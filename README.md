@@ -15,7 +15,7 @@ On Windows, install Visual Studio C++ Build Tools with a Windows SDK.
 Windows x64 / CPython 3.12 has been tested; Linux and macOS are not yet verified.
 
 ```sh
-git clone https://github.com/spractical-ai/candle-maker.git
+git clone https://github.com/encoder-ai/candle-maker.git
 cd candle-maker
 python -m venv .venv
 ```
