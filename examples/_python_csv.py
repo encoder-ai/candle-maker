@@ -6,7 +6,7 @@ from math import isfinite
 
 import numpy as np
 
-from candle_maker import CandleDataLoader, _native
+from candle_maker import DataLoader, _native
 from candle_maker._timestamps import normalize_time, time_ticks
 
 
@@ -56,7 +56,7 @@ def _windows(prices, size, step):
     return views[::step].transpose(0, 2, 1).copy(order="C")
 
 
-class PythonCsvLoader(CandleDataLoader):
+class PythonCsvLoader(DataLoader):
 
     def _batches(self):
         size = self.window_size

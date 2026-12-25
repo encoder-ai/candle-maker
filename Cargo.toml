@@ -3,7 +3,7 @@ name = "candle-maker"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.83"
-description = "Minimal batched RGB candlestick renderer for Python"
+description = "Streaming time-series windows and batched candlestick rendering for Python"
 
 [lib]
 name = "_native"

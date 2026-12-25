@@ -5,7 +5,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from candle_maker import CandleDataLoader
+from candle_maker import DataLoader
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -24,7 +24,7 @@ def main():
     args = parser.parse_args()
     stride = args.candles if args.stride is None else args.stride
     try:
-        loader = CandleDataLoader(
+        loader = DataLoader(
             args.csv, window_size=args.candles, batch_size=args.batch_size, stride=stride,
             height=args.height, width=args.width, use_axis=args.use_axis, time_column=args.time_column,
             drop_last=True,

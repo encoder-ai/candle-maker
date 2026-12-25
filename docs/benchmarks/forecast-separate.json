@@ -1,0 +1,53 @@
+{
+  "csv": "BTCUSDT-1h.csv",
+  "options": {
+    "output_type": "ts",
+    "horizon": 12,
+    "feature_columns": [
+      "open",
+      "high",
+      "low",
+      "close"
+    ],
+    "target_columns": [
+      "volume",
+      "close"
+    ],
+    "window_size": 64,
+    "batch_size": 256,
+    "stride": 1,
+    "height": 128,
+    "width": 128,
+    "use_axis": false,
+    "time_column": null,
+    "reuse_buffer": true
+  },
+  "ohlc_only": false,
+  "python": "3.12.3",
+  "numpy": "2.4.6",
+  "platform": "Windows-11-10.0.26200-SP0",
+  "count": 68074,
+  "verified": true,
+  "seconds": {
+    "rust": [
+      0.050553199999967546,
+      0.050359599999978855,
+      0.043715300000030766,
+      0.04627749999997377,
+      0.04563960000007228,
+      0.04749010000000453
+    ],
+    "python": [
+      0.18754920000003494,
+      0.2007439000000204,
+      0.19564470000000256,
+      0.18791220000002795,
+      0.22346509999999853,
+      0.22997639999994135
+    ]
+  },
+  "samples_per_second": {
+    "rust": 1451972.7496494686,
+    "python": 343471.0281778843
+  }
+}

@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "candle-maker"
 version = "0.1.0"
-description = "Fast Rust candlestick charts as NumPy RGB batches"
+description = "Stream time-series forecast pairs and candlestick images as NumPy batches with Rust"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = ["numpy>=2,<3"]
