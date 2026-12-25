@@ -154,7 +154,8 @@ fn validate(
             .and_then(|offset| offset.checked_add(candles))
             .and_then(|rows| rows.checked_mul(4))
     };
-    if stride == 0 || stride > candles || expected != Some(data.len()) {
+    // A projected forecast window may be shorter than the step between samples.
+    if stride == 0 || expected != Some(data.len()) {
         return Err(RenderError::Invalid(
             "input shape does not match data".into(),
         ));
@@ -353,6 +354,18 @@ mod tests {
         assert_eq!(render(&rows, 2, 2, 32, 32, opts).unwrap(), reference);
         assert!(render(&rows[..8], 2, 2, 32, 32, opts).is_err());
         assert!(render(&rows, usize::MAX, 2, 32, 32, opts).is_err());
+    }
+
+    #[test]
+    fn candles_between_short_horizons_do_not_change_their_scale() {
+        let rows = [1., 3., 0., 2., 1., 10000., -10000., 1., 3., 4., 2., 2.];
+        let dense = [&rows[..4], &rows[8..]].concat();
+        let reference = render(&dense, 2, 1, 32, 32, RenderOptions::default()).unwrap();
+        let opts = RenderOptions {
+            window_stride: Some(2),
+            ..Default::default()
+        };
+        assert_eq!(render(&rows, 2, 1, 32, 32, opts).unwrap(), reference);
     }
 
     #[test]

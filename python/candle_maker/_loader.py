@@ -18,7 +18,9 @@ from . import _native
 
 
 _OHLC = ("open", "high", "low", "close")
-_SeriesBatch = tuple[NDArray[np.float64], NDArray[np.float64]]
+_Numeric = NDArray[np.float64]
+_Images = NDArray[np.uint8]
+_Side = _Numeric | _Images | tuple[_Numeric, _Images]
 _FileStamp = tuple[int, int, int, int]
 
 
@@ -74,13 +76,16 @@ def _names(value: Sequence[str], option: str) -> tuple[str, ...]:
 class DataLoader:
     """Stream images or supervised time-series batches from a UTF-8 CSV.
 
-    output_type="image" (default) yields (B, H, W, 3) uint8 OHLC images.
+    output_type="image" (default) without a horizon yields uint8 OHLC images.
+    With a horizon it replaces the indicated side(s) of (X, y) with images.
+    output_type="both" pairs the numeric array with an image on those sides.
+    image_window selects "lookback" (default), "horizon", or "both".
     output_type="ts" yields float64 (X, y) pairs of shape (B, window_size, features)
     and (B, horizon, targets). Targets immediately follow each lookback.
     Forecasts use OHLC when all four columns exist. Otherwise they use the
     non-time columns in CSV order. Targets default to the selected features.
     Call resolve_columns() to inspect the two selections before iteration.
-    Use split() to partition source rows before building windows in either mode.
+    Use split() to partition source rows before building windows in any mode.
 
     Each iteration starts at the first row of the loader. Window starts are
     separated by stride rows. Only complete windows are emitted. Set
@@ -91,9 +96,10 @@ class DataLoader:
 
     path: str | PathLike[str]
     _: KW_ONLY
-    output_type: Literal["ts", "image"] = "image"
+    output_type: Literal["ts", "image", "both"] = "image"
+    image_window: Literal["lookback", "horizon", "both"] | None = None
     window_size: int = 64
-    horizon: int = 1
+    horizon: int | None = None
     feature_columns: Sequence[str] | None = None
     target_columns: Sequence[str] | None = None
     batch_size: int = 256
@@ -111,10 +117,21 @@ class DataLoader:
         if not isinstance(self.output_type, str):
             raise TypeError("output_type must be a string")
         mode = self.output_type
-        if mode not in ("ts", "image"):
-            raise ValueError("output_type must be 'ts' or 'image'")
+        if mode not in ("ts", "image", "both"):
+            raise ValueError("output_type must be 'ts', 'image' or 'both'")
+        if self.image_window is not None:
+            if not isinstance(self.image_window, str):
+                raise TypeError("image_window must be a string")
+            if self.image_window not in ("lookback", "horizon", "both"):
+                raise ValueError("image_window must be 'lookback', 'horizon' or 'both'")
+            if mode == "ts":
+                raise ValueError("image_window requires output_type='image' or 'both'")
+        if self.horizon is None and mode != "image":
+            object.__setattr__(self, "horizon", 1)
         for name in ("window_size", "horizon", "batch_size", "stride", "height", "width"):
             value = getattr(self, name)
+            if name == "horizon" and value is None:
+                continue
             if isinstance(value, (bool, np.bool_)):
                 raise TypeError(f"{name} must be a positive integer")
             value = index(value)
@@ -126,11 +143,11 @@ class DataLoader:
             if not isinstance(value, (bool, np.bool_)):
                 raise TypeError(f"{name} must be a boolean")
             object.__setattr__(self, name, bool(value))
-        if mode == "image" and (self.horizon != 1 or self.feature_columns is not None
-                                   or self.target_columns is not None):
-            raise ValueError("horizon, feature_columns and target_columns require output_type='ts'")
+        if self.horizon is None and (self.image_window in ("horizon", "both")
+                                     or self.feature_columns is not None or self.target_columns is not None):
+            raise ValueError("forecast images and column selections require a horizon")
         if mode == "ts" and self.use_axis:
-            raise ValueError("use_axis requires output_type='image'")
+            raise ValueError("use_axis requires output_type='image' or 'both'")
         if self.use_axis and (self.height < 64 or self.width < 112):
             raise ValueError("use_axis=True requires height >= 64 and width >= 112")
         if self.time_column is not None:
@@ -138,12 +155,12 @@ class DataLoader:
                 raise TypeError("time_column must be a string")
             if not self.time_column.strip():
                 raise ValueError("time_column must be nonempty")
-        if mode == "ts":
+        if self.horizon is not None:
             features = None if self.feature_columns is None else _names(self.feature_columns, "feature_columns")
             targets = features if self.target_columns is None else _names(self.target_columns, "target_columns")
             # Keep the existing OHLC/time conflict check before opening a file.
             # Rust resolves omitted columns when it reads the header.
-            selected = (features or _OHLC) + (targets or ())
+            selected = (features or _OHLC) + (targets or ()) + (_OHLC if mode != "ts" else ())
             if self.time_column and self.time_column.strip().lower() in {s.lower() for s in selected}:
                 raise ValueError("time_column cannot also be a numeric feature or target")
             object.__setattr__(self, "feature_columns", features)
@@ -154,11 +171,11 @@ class DataLoader:
         if part is not None and _stamp(self.path) != part.stamp:
             raise ValueError("CSV changed after splitting. Create new splits from the original loader.")
         forecast = None
-        if self.output_type == "ts":
+        if self.horizon is not None:
             forecast = (self.horizon, self.feature_columns, self.target_columns)
         stream = _native.CsvStream(
             self.path, self.window_size, self.batch_size, self.stride,
-            self.drop_last, self.time_column, forecast,
+            self.drop_last, self.time_column, forecast, self.output_type != "ts",
         )
         if part is not None:
             stream.select_rows(part.offset, part.line, part.skip, len(part.rows))
@@ -175,7 +192,7 @@ class DataLoader:
         rows = self.row_range
         if rows is None:
             return None
-        span = self.window_size + (self.horizon if self.output_type == "ts" else 0)
+        span = self.window_size + (self.horizon or 0)
         count = max(0, 1 + (len(rows) - span) // self.stride)
         return count - count % self.batch_size if self.drop_last else count
 
@@ -215,36 +232,58 @@ class DataLoader:
 
     def resolve_columns(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
         """Read the header and return (feature names, target names) in array order."""
-        if self.output_type != "ts":
-            raise ValueError("resolve_columns() requires output_type='ts'")
+        if self.horizon is None:
+            raise ValueError("resolve_columns() requires a forecast, e.g. output_type='ts'")
         features, targets = self._stream().forecast_columns()
         return tuple(features), tuple(targets)
 
-    def iter_ohlc(self) -> Iterator[NDArray[np.float64]]:
-        """Read independent, contiguous (B, window_size, 4) float64 batches."""
-        if self.output_type != "image":
-            raise ValueError("iter_ohlc() requires output_type='image'")
+    def iter_ohlc(self, window: Literal["lookback", "horizon"] = "lookback") -> Iterator[_Numeric]:
+        """Read independent OHLC windows aligned with the emitted samples."""
+        if self.output_type == "ts":
+            raise ValueError("iter_ohlc() requires output_type='image' or 'both'")
+        if window not in ("lookback", "horizon") or (window == "horizon" and self.horizon is None):
+            raise ValueError("choose 'lookback' or, for forecasts, 'horizon'")
         stream = self._stream()
         while stream.advance():
-            yield stream.ohlc()
+            yield stream.ohlc(window == "horizon")
 
-    def _pairs(self, stream: _native.CsvStream) -> Iterator[_SeriesBatch]:
+    def _pairs(self, stream: _native.CsvStream) -> Iterator[tuple[_Side, _Side]]:
+        assert self.horizon is not None
         features, targets = stream.forecast_columns()
-        buffers = None
-        while count := stream.advance():
-            if buffers is None or not self.reuse_buffer:
-                buffers = (
-                    np.empty((count, self.window_size, len(features)), dtype=np.float64),
-                    np.empty((count, self.horizon, len(targets)), dtype=np.float64),
-                )
-            x, y = buffers
-            batch = x[:count], y[:count]
-            stream.forecast_into(*batch)
-            yield batch
+        x_image = self.output_type != "ts" and self.image_window != "horizon"
+        y_image = self.image_window in ("horizon", "both")
+        x_numeric = self.output_type != "image" or not x_image
+        y_numeric = self.output_type != "image" or not y_image
+        x = y = None
+        charts: dict[bool, _Images] = {}
 
-    def __iter__(self) -> Iterator[NDArray[np.uint8] | _SeriesBatch]:
+        def side(values: _Numeric | None, draw: bool, future: bool, count: int) -> _Side:
+            if not draw:
+                assert values is not None
+                return values
+            if self.reuse_buffer:
+                if future not in charts:
+                    charts[future] = np.empty((count, self.height, self.width, 3), dtype=np.uint8)
+                images = charts[future][:count]
+                stream.render_into(images, self.use_axis, future)
+            else:
+                images = stream.render(self.height, self.width, self.use_axis, future)
+            return images if values is None else (values, images)
+
+        while count := stream.advance():
+            if x_numeric and (x is None or not self.reuse_buffer):
+                x = np.empty((count, self.window_size, len(features)), dtype=np.float64)
+            if y_numeric and (y is None or not self.reuse_buffer):
+                y = np.empty((count, self.horizon, len(targets)), dtype=np.float64)
+            xb = x[:count] if x is not None else None
+            yb = y[:count] if y is not None else None
+            if xb is not None or yb is not None:
+                stream.forecast_into(xb, yb)
+            yield side(xb, x_image, False, count), side(yb, y_image, True, count)
+
+    def __iter__(self) -> Iterator[_Images | tuple[_Side, _Side]]:
         stream = self._stream()
-        if self.output_type == "ts":
+        if self.horizon is not None:
             yield from self._pairs(stream)
             return
         out = None

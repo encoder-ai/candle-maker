@@ -118,7 +118,7 @@ def test_invalid_target_preserves_reused_outputs(tmp_path, bad):
     ({"feature_columns": []}, ValueError), ({"feature_columns": ["a", " A "]}, ValueError),
     ({"target_columns": " "}, ValueError), ({"target_columns": [1]}, TypeError),
     ({"target_columns": {"a"}}, TypeError), ({"time_column": "Close"}, ValueError),
-    ({"use_axis": True}, ValueError), ({"output_type": "image", "horizon": 2}, ValueError),
+    ({"use_axis": True}, ValueError), ({"output_type": "image", "image_window": "horizon"}, ValueError),
     ({"output_type": "image", "target_columns": "close"}, ValueError),
 ])
 def test_invalid_options_before_open(settings, error):

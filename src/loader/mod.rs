@@ -1,4 +1,4 @@
-//! One reader per iterator. A batch stores each source row only once.
+//! One reader per iterator. Overlapping samples share a rolling block of rows.
 mod columns;
 mod records;
 mod times;
@@ -50,17 +50,41 @@ pub(super) struct CsvStream {
     awareness: Option<bool>,
     row_values: Vec<f64>,
     data: Vec<f64>,
+    // Only needed when numeric selections differ from canonical OHLC.
+    chart_columns: Option<[usize; 4]>,
+    prices: Vec<f64>,
     dates: Vec<NaiveDateTime>,
     count: usize,
     remaining: Option<usize>,
 }
 
 impl CsvStream {
-    fn image_mode(&self) -> PyResult<()> {
-        if self.columns.forecast.is_some() {
+    // Return only the rows covered by this side of the forecast. Each chart
+    // has its own bounds and price scale, even when the windows overlap.
+    fn image_data(&self, future: bool) -> PyResult<(&[f64], usize, usize)> {
+        if self.columns.ohlc.is_none() {
             return Err(PyValueError::new_err("expected an image stream"));
         }
-        Ok(())
+        let horizon = self.columns.forecast.as_ref().map_or(0, |f| f.horizon);
+        let lookback = self.size - horizon;
+        if future && horizon == 0 {
+            return Err(PyValueError::new_err("horizon images require a forecast"));
+        }
+        let (start, candles) = if future {
+            (lookback, horizon)
+        } else {
+            (0, lookback)
+        };
+        let prices = if self.chart_columns.is_some() {
+            &self.prices
+        } else {
+            &self.data
+        };
+        if self.count == 0 {
+            return Ok((&[], 0, candles));
+        }
+        let end = start + (self.count - 1) * self.step() + candles;
+        Ok((&prices[start * 4..end * 4], start, candles))
     }
 
     fn step(&self) -> usize {
@@ -75,6 +99,9 @@ impl CsvStream {
         self.count = 0;
         let width = self.columns.width();
         self.data.drain(..consumed * width);
+        if self.chart_columns.is_some() {
+            self.prices.drain(..consumed * 4);
+        }
         if !self.dates.is_empty() {
             self.dates.drain(..consumed);
         }
@@ -107,7 +134,10 @@ impl CsvStream {
             self.position = (self.position + 1) % self.stride;
             if keep {
                 self.data.extend_from_slice(&self.row_values);
-                if let Some(value) = timestamp.filter(|_| self.columns.forecast.is_none()) {
+                if let Some(indices) = self.chart_columns {
+                    self.prices.extend(indices.map(|i| self.row_values[i]));
+                }
+                if let Some(value) = timestamp.filter(|_| self.columns.ohlc.is_some()) {
                     self.dates.push(value);
                 }
             }
@@ -119,15 +149,25 @@ impl CsvStream {
         self.count = (rows - self.size) / step + 1;
         let used = self.size + (self.count - 1) * step;
         self.data.truncate(used * width);
+        if self.chart_columns.is_some() {
+            self.prices.truncate(used * 4);
+        }
         self.dates.truncate(used);
         Ok(self.count)
     }
 
-    fn labels(&self, width: usize, use_axis: bool) -> Option<TimeLabels> {
+    fn labels(
+        &self,
+        width: usize,
+        use_axis: bool,
+        start: usize,
+        candles: usize,
+    ) -> Option<TimeLabels> {
         (use_axis && self.columns.time.is_some()).then(|| {
-            self.dates
-                .windows(self.size)
+            self.dates[start..]
+                .windows(candles)
                 .step_by(self.step())
+                .take(self.count)
                 .map(|dates| Some(times::ticks(dates, width)))
                 .collect()
         })
@@ -149,7 +189,8 @@ impl CsvStream {
 #[pymethods]
 impl CsvStream {
     #[new]
-    #[pyo3(signature = (path, window_size, batch_size, stride, drop_last, time_column=None, forecast=None))]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (path, window_size, batch_size, stride, drop_last, time_column=None, forecast=None, images=false))]
     fn new(
         path: PathBuf,
         window_size: usize,
@@ -158,6 +199,7 @@ impl CsvStream {
         drop_last: bool,
         time_column: Option<String>,
         forecast: Option<ForecastSpec>,
+        images: bool,
     ) -> PyResult<Self> {
         if window_size == 0 || batch_size == 0 || stride == 0 {
             return Err(PyValueError::new_err(
@@ -173,7 +215,7 @@ impl CsvStream {
             .ok_or_else(|| PyValueError::new_err("CSV window dimensions are too large"))?;
         let mut reader = Records::new(BufReader::with_capacity(64 * 1024, File::open(&path)?))?;
         let columns = match reader.read() {
-            Ok(Some(header)) => Columns::new(&header, time_column.as_deref(), forecast)
+            Ok(Some(header)) => Columns::new(&header, time_column.as_deref(), forecast, images)
                 .map_err(|message| invalid(&path, header.line, message))?,
             Ok(None) => return Err(invalid(&path, reader.line, "missing CSV header")),
             Err(error) => return Err(read_error(&path, reader.line, error)),
@@ -185,6 +227,10 @@ impl CsvStream {
             path,
             reader,
             row_values: vec![0.0; columns.width()],
+            chart_columns: columns
+                .ohlc
+                .filter(|&order| columns.width() != 4 || order != [0, 1, 2, 3]),
+            prices: Vec::new(),
             columns,
             size,
             stride,
@@ -289,32 +335,33 @@ impl CsvStream {
         ))
     }
 
-    fn ohlc<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray3<f64>>> {
-        self.image_mode()?;
+    #[pyo3(signature = (future=false))]
+    fn ohlc<'py>(&self, py: Python<'py>, future: bool) -> PyResult<Bound<'py, PyArray3<f64>>> {
+        let (prices, _, candles) = self.image_data(future)?;
         let mut flat = Vec::new();
         let len = self
             .count
-            .checked_mul(self.size * 4)
+            .checked_mul(candles * 4)
             .ok_or_else(|| PyValueError::new_err("OHLC batch too large"))?;
         flat.try_reserve_exact(len)
             .map_err(|e| PyMemoryError::new_err(e.to_string()))?;
-        for sample in self
-            .data
-            .windows(self.size * 4)
+        for sample in prices
+            .windows(candles * 4)
             .step_by(self.step() * 4)
             .take(self.count)
         {
             flat.extend_from_slice(sample);
         }
-        let array = Array3::from_shape_vec((self.count, self.size, 4), flat)
+        let array = Array3::from_shape_vec((self.count, candles, 4), flat)
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         Ok(array.into_pyarray(py))
     }
 
+    #[pyo3(signature = (x, y))]
     fn forecast_into(
         &self,
-        mut x: PyReadwriteArray3<'_, f64>,
-        mut y: PyReadwriteArray3<'_, f64>,
+        mut x: Option<PyReadwriteArray3<'_, f64>>,
+        mut y: Option<PyReadwriteArray3<'_, f64>>,
     ) -> PyResult<()> {
         let forecast = self
             .columns
@@ -322,20 +369,30 @@ impl CsvStream {
             .as_ref()
             .ok_or_else(|| PyValueError::new_err("expected output_type='ts'"))?;
         let lookback = self.size - forecast.horizon;
-        if x.as_array().dim() != (self.count, lookback, forecast.features)
-            || y.as_array().dim() != (self.count, forecast.horizon, forecast.targets.len())
-            || !x.as_array().is_standard_layout()
-            || !y.as_array().is_standard_layout()
-        {
-            return Err(PyValueError::new_err(
-                "expected contiguous X and y with matching batch, window and column sizes",
-            ));
+        for (out, shape) in [
+            (x.as_ref(), (self.count, lookback, forecast.features)),
+            (
+                y.as_ref(),
+                (self.count, forecast.horizon, forecast.targets.len()),
+            ),
+        ] {
+            if out
+                .is_some_and(|a| a.as_array().dim() != shape || !a.as_array().is_standard_layout())
+            {
+                return Err(PyValueError::new_err(
+                    "expected contiguous X and y with matching batch, window and column sizes",
+                ));
+            }
         }
         let x = x
-            .as_slice_mut()
+            .as_mut()
+            .map(|a| a.as_slice_mut())
+            .transpose()
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         let y = y
-            .as_slice_mut()
+            .as_mut()
+            .map(|a| a.as_slice_mut())
+            .transpose()
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         forecast.write(
             &self.data,
@@ -348,21 +405,23 @@ impl CsvStream {
         Ok(())
     }
 
+    #[pyo3(signature = (height, width, use_axis, future=false))]
     fn render<'py>(
         &self,
         py: Python<'py>,
         height: usize,
         width: usize,
         use_axis: bool,
+        future: bool,
     ) -> PyResult<Bound<'py, PyArray4<u8>>> {
-        self.image_mode()?;
+        let (prices, start, candles) = self.image_data(future)?;
         let pixels = py
             .detach(|| {
-                let labels = self.labels(width, use_axis);
+                let labels = self.labels(width, use_axis, start, candles);
                 renderer::render(
-                    &self.data,
+                    prices,
                     self.count,
-                    self.size,
+                    candles,
                     height,
                     width,
                     self.options(use_axis, &labels),
@@ -374,8 +433,14 @@ impl CsvStream {
         Ok(array.into_pyarray(py))
     }
 
-    fn render_into(&self, mut out: PyReadwriteArray4<'_, u8>, use_axis: bool) -> PyResult<()> {
-        self.image_mode()?;
+    #[pyo3(signature = (out, use_axis, future=false))]
+    fn render_into(
+        &self,
+        mut out: PyReadwriteArray4<'_, u8>,
+        use_axis: bool,
+        future: bool,
+    ) -> PyResult<()> {
+        let (prices, start, candles) = self.image_data(future)?;
         let (batch, height, width, channels) = out.as_array().dim();
         if batch != self.count || channels != 3 || !out.as_array().is_standard_layout() {
             return Err(PyValueError::new_err(
@@ -385,11 +450,11 @@ impl CsvStream {
         let pixels = out
             .as_slice_mut()
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let labels = self.labels(width, use_axis);
+        let labels = self.labels(width, use_axis, start, candles);
         renderer::render_into(
-            &self.data,
+            prices,
             self.count,
-            self.size,
+            candles,
             height,
             width,
             pixels,
