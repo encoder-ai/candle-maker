@@ -19,7 +19,8 @@ See [forecasting from ETTm1](#forecasting-from-ettm1) for a multivariate
 CSV without candle columns. Use `output_type="ts"` for numeric pairs or
 [`plot_type="line"`](#plot-types-and-axes) to include images.
 All modes support [train, validation, and test splits](#train-validation-and-test-splits)
-with disjoint source rows.
+with disjoint source rows. For repeated epochs on a dataset that fits in
+RAM, [cache the parsed rows](#cache-parsed-rows) with `cache=True`.
 
 ## Install
 
@@ -283,12 +284,14 @@ All selected values must be finite. A malformed value raises an error with
 its line and column, so the set of channels stays constant across batches.
 
 `resolve_columns()` reads the header on demand and returns the feature and
-target names in array order. Each pass resolves the header again.
+target names in array order. It does not populate the data cache.
 
 On the local ETTm1 file the example produced 69,489 pairs. With
-`reuse_buffer=True`, the Rust loader delivered **1,318,354 pairs/s**,
-5.40× the streaming Python and NumPy reference on the same machine.
-See [ETTm1 validation and benchmarks](docs/benchmarks/ettm1.md).
+`reuse_buffer=True`, streaming delivered 1,155,391 pairs/s. Adding
+`cache=True` delivered 1,102,729 pairs/s on the first pass and
+**4,949,200 pairs/s** on repeat passes (4.28× streaming).
+See [cache timings](docs/benchmarks/cache.md) and
+[earlier ETTm1 comparisons with Python](docs/benchmarks/ettm1.md).
 
 ## Forecast with images
 
@@ -374,7 +377,7 @@ for images in loader:
 
 By default the first two images use rows 1–64 and 2–65, counting data rows
 from 1. Set `stride=64` for consecutive, non-overlapping 64-candle charts.
-Rust reads and validates each row once per pass, parses timestamps, and
+By default, Rust reads and validates each row once per pass, parses configured timestamps, and
 carries overlapping rows across batch boundaries. The renderer reads windows
 directly from that shared block. For example, 256 overlapping windows of 64
 candles at stride 1 need just 319 source rows in the batch. Each new loop
@@ -463,7 +466,8 @@ The original loader still reads the whole file. For the candlestick example,
 
 Rust scans the CSV once to count records, check its structure and any
 configured timestamps, and save file positions for subsequent passes.
-Numeric values are validated as each split streams. Keep the CSV unchanged
+Numeric values are validated when each split streams or builds its own cache.
+Keep the CSV unchanged
 while using these loaders and call `split()` again after updating the file.
 Fit any scalers or imputers on training data alone and ensure input features
 use only information available at prediction time.
@@ -477,9 +481,93 @@ because they would cross a split boundary.
 | ETTm1, 96 input rows and 96 OT targets | 48,585 | 10,261 | 10,261 | 382 |
 | BTCUSDT-1h, 64 candles per image | 47,641 | 10,159 | 10,160 | 126 |
 
+## Cache parsed rows
+
+Set `cache=True` to parse a CSV once and reuse the same loader across epochs.
+This works for all output modes, including image-only streams. Leave the
+default `cache=False` for bounded memory, a single pass or a quick first batch.
+
+```python
+from candle_maker import DataLoader
+
+loader = DataLoader(
+    "sample_data/ETTm1.csv",
+    output_type="ts", window_size=96, horizon=96, target_columns="OT",
+    batch_size=256, cache=True,
+)
+train, validation, test = loader.split()
+for epoch in range(3):
+    pairs = sum(len(X) for X, y in train)
+    print(epoch, pairs, train.cache_nbytes)
+
+train.clear_cache()
+```
+
+- **First pass.** When you request the first batch, Rust reads and validates
+  the entire selected partition. A bad row anywhere in it raises an error
+  before the first batch. Splitting uses a separate index scan. Each split
+  caches only its own rows when used, so training leaves the validation and
+  test caches empty.
+- **Later passes.** Iterators share read-only rows and have independent
+  positions. Rust generates windows and images on demand. `reuse_buffer=True`
+  independently opts into overwriting output arrays on the next step.
+  Copy arrays you keep or pass to asynchronous consumers.
+- **Memory.** Allow 8 bytes per retained row per distinct numeric column,
+  plus any chart-specific column layout and timestamps. The cache skips
+  stride gaps. Requesting `iter_ohlc()` on a line loader may add a separate
+  OHLC cache. `cache_nbytes` reports reserved row storage, excluding output
+  buffers and temporary allocations. `clear_cache()` releases the loader's
+  reference. Active iterators keep their snapshot until they finish.
+- **File changes.** Each new pass checks file identity, size and modification
+  time. An unsplit loader rebuilds on a detected change. Recreate splits
+  after editing the CSV. Keep files stable during use and clear the cache
+  manually after edits that preserve all checked metadata.
+
 ## CSV streaming performance
 
+With `reuse_buffer=True`, the updated renderer streamed **460,639 black
+candlestick images/s**, up from 344,499 (+33.7%) on the same machine.
+Both builds produced identical pixels. The run used 128 × 128 RGB images,
+64-row windows, batches of 256 and no axes. Fresh buffers, the default,
+measured 123,957 images/s. When reusing buffers, consume each batch before
+advancing or copy any arrays you keep.
+
+See the [throughput analysis](docs/benchmarks/throughput.md) for all six
+plot types, numeric forecasts, paired images, thread counts and stage timings.
+
+### Seven supervised configurations
+
+The table shows **forecast pairs per second** for 68,149 hourly BTCUSDT
+rows, a 96-row lookback and a 24-row horizon. Each pass produced 68,030
+pairs with four OHLC columns, stride 1, batches of 256 and `reuse_buffer=True`.
+Images were 128 × 128 black-background candlesticks without axes. Each pair
+counts once, even when it includes two charts.
+
+| `output_type` | `image_window` | Stream | First cached pass | Repeat cached pass | Repeat vs stream |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `ts` | — | 1,797,861 | 1,751,162 | 18,128,281 | 10.08× |
+| `image` | `lookback` | 365,316 | 366,401 | 484,046 | 1.33× |
+| `image` | `horizon` | 408,472 | 414,056 | 527,479 | 1.29× |
+| `image` | `both` | 154,638 | 146,860 | 164,308 | 1.06× |
+| `both` | `lookback` | 334,827 | 351,067 | 401,709 | 1.20× |
+| `both` | `horizon` | 300,986 | 307,550 | 363,096 | 1.21× |
+| `both` | `both` | 132,388 | 126,674 | 139,624 | 1.05× |
+
+The first cached pass includes loading and validating all rows. Subsequent
+passes reuse **2.08 MiB** of parsed data. In the numeric benchmark a full
+pass fell from 37.8 ms to 3.8 ms. The two-image cases still generate 136,060
+charts per pass, so caching saves a smaller fraction of the work.
+
+With independent arrays (the default `reuse_buffer=False`), repeated numeric
+passes reached **3,813,223 pairs/s** versus 1,228,534 streaming (3.10×).
+See [all results and raw timings](docs/benchmarks/cache.md) for both buffer
+settings. Rates use six passes per case on an Intel Core i7-1165G7 running
+Windows 11 with a warm file cache. They exclude training and device transfers.
+Small differences can vary with system load.
+
 ### Plot type benchmarks
+
+The palette comparison below predates the reusable background optimization.
 
 Each configuration streamed 68,086 images from 68,149 hourly BTCUSDT rows
 with a 64-row window, stride 1, batch size 256, 128 × 128 RGB output and
@@ -511,7 +599,7 @@ Results vary with the hardware and system load. The [color benchmark data](docs/
 includes the palettes and per-pass times for all 36 configurations.
 The [earlier default-only run](docs/benchmarks/plot-types.json) is also available.
 
-### Seven supervised configurations
+### Earlier comparison with Python
 
 On 68,149 hourly BTCUSDT rows, each pass produced **68,030 forecast pairs**
 with a 96-row lookback and a 24-row horizon. All numeric outputs used the
@@ -707,6 +795,8 @@ DataFrames. Numeric arrays remain the fast path.
   distributes larger batches across CPU workers.
 - **Less memory work:** `render()` transfers its pixel allocation to NumPy
   without another pixel copy. `render_into()` reuses storage between batches.
+- **Optional row cache.** Rust shares parsed columns across passes, keeping
+  memory proportional to retained rows even for heavily overlapping windows.
 - **Cached geometry and release builds:** candle positions are cached per
   calling thread for up to 4,096 candles; thin LTO optimizes the native code.
 
@@ -756,6 +846,9 @@ python examples/benchmark_plot_types.py path/to/prices.csv --colors --json outpu
 python examples/benchmark_csv.py path/to/prices.csv --reuse-buffer --compare-python --repeats 6
 python examples/benchmark_csv.py path/to/prices.csv --output-type ts --horizon 12 --targets close --reuse-buffer --compare-python --repeats 6
 python examples/benchmark_multimodal.py path/to/prices.csv --reuse-buffer --repeats 6
+python examples/benchmark_cache.py path/to/prices.csv --json output/cache.json
+python examples/benchmark_cache.py path/to/prices.csv --fresh-buffers --json output/cache-fresh.json
+python examples/benchmark_cache.py sample_data/ETTm1.csv --ts-target OT --horizon 96
 ```
 
 The preview uses non-overlapping windows by default. Pass `--stride 1` for
@@ -763,7 +856,9 @@ the loader's sliding windows. The benchmark checks each batch against the
 Python reference, then alternates timed passes. Omit `--reuse-buffer` to
 measure independent output batches. For `benchmark_csv.py`, omit
 `--compare-python` to time Rust alone. The multimodal benchmark always
-checks all seven configurations against the Python reference.
+checks all seven configurations against the Python reference. The cache
+benchmark compares both cached passes against streaming and rotates the
+order of the three measurements. It defaults to reusable output buffers.
 
 Datasets in `sample_data/`, build products, and local toolchains are intentionally
 ignored. The in-memory example and synthetic benchmark need no dataset.

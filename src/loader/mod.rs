@@ -1,4 +1,4 @@
-//! One reader per iterator. Overlapping samples share a rolling block of rows.
+//! Overlapping samples share a rolling block or an immutable cache of parsed rows.
 mod columns;
 mod records;
 mod times;
@@ -18,11 +18,16 @@ use records::Records;
 use std::fs::File;
 use std::io::{self, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 // Logical data row, byte offset, and physical lines consumed. Keep just one
 // checkpoint per block during split planning and only three after planning.
 type Checkpoint = (usize, u64, usize);
 const BLOCK_ROWS: usize = 4096;
+
+fn allocation_error(error: std::collections::TryReserveError) -> PyErr {
+    PyMemoryError::new_err(error.to_string())
+}
 
 fn invalid(path: &Path, line: usize, message: impl std::fmt::Display) -> PyErr {
     PyValueError::new_err(format!("{}, line {line}: {message}", path.display()))
@@ -36,27 +41,39 @@ fn read_error(path: &Path, line: usize, error: io::Error) -> PyErr {
     }
 }
 
+#[derive(Default)]
+struct Rows {
+    data: Vec<f64>,
+    // Only needed when numeric selections differ from the chart order.
+    prices: Vec<f64>,
+    dates: Vec<NaiveDateTime>,
+}
+
+struct Input {
+    reader: Records<BufReader<File>>,
+    position: usize,
+    awareness: Option<bool>,
+    row_values: Vec<f64>,
+    remaining: Option<usize>,
+}
+
 #[pyclass(module = "candle_maker._native")]
 pub(super) struct CsvStream {
     path: PathBuf,
-    reader: Records<BufReader<File>>,
+    // A live reader has exclusive access to its rolling rows. After loading
+    // the whole partition we drop the file and share rows across iterators.
+    input: Option<Input>,
+    rows: Arc<Rows>,
+    start: usize,
     columns: Columns,
     // Total rows required by one sample, including the forecast if present.
     size: usize,
     stride: usize,
     limit: usize,
     drop_last: bool,
-    position: usize,
-    awareness: Option<bool>,
-    row_values: Vec<f64>,
-    data: Vec<f64>,
-    // Only needed when numeric selections differ from canonical OHLC.
     chart_columns: Vec<usize>,
     style: renderer::Style,
-    prices: Vec<f64>,
-    dates: Vec<NaiveDateTime>,
     count: usize,
-    remaining: Option<usize>,
 }
 
 impl CsvStream {
@@ -77,13 +94,14 @@ impl CsvStream {
             (0, lookback)
         };
         let prices = if !self.chart_columns.is_empty() {
-            &self.prices
+            &self.rows.prices
         } else {
-            &self.data
+            &self.rows.data
         };
         if self.count == 0 {
             return Ok((&[], 0, candles));
         }
+        let start = self.start + start;
         let end = start + (self.count - 1) * self.step() + candles;
         let channels = self.style.channels();
         Ok((&prices[start * channels..end * channels], start, candles))
@@ -93,73 +111,70 @@ impl CsvStream {
         self.stride.min(self.size)
     }
 
-    fn fill(&mut self) -> PyResult<usize> {
-        let step = self.step();
-        // Keep only the tail shared with the next batch. Gaps are validated
-        // during reading but never stored, even for arbitrarily large strides.
-        let consumed = self.count * step;
-        self.count = 0;
+    fn read_rows_batch(&mut self, consumed: usize) -> PyResult<()> {
+        // Keep only the tail shared with the next batch.
         let width = self.columns.width();
-        self.data.drain(..consumed * width);
-        if !self.chart_columns.is_empty() {
-            self.prices.drain(..consumed * self.chart_columns.len());
+        let rows = Arc::get_mut(&mut self.rows).expect("reader owns its rows");
+        rows.data.drain(..consumed * width);
+        rows.prices.drain(..consumed * self.chart_columns.len());
+        if !rows.dates.is_empty() {
+            rows.dates.drain(..consumed);
         }
-        if !self.dates.is_empty() {
-            self.dates.drain(..consumed);
-        }
-        while self.remaining != Some(0) && self.data.len() < self.limit * width {
-            let row = match self.reader.read() {
+        self.read_rows(self.limit * width)
+    }
+
+    fn read_rows(&mut self, max_values: usize) -> PyResult<()> {
+        let input = self.input.as_mut().expect("reading requires a CSV reader");
+        let rows = Arc::get_mut(&mut self.rows).expect("reader owns its rows");
+        let width = self.columns.width();
+        // Validate stride gaps as usual but never store them.
+        while input.remaining != Some(0) && rows.data.len() < max_values {
+            let row = match input.reader.read() {
                 Ok(Some(row)) => row,
                 Ok(None) => {
-                    if self.remaining.is_some() {
+                    if input.remaining.is_some() {
                         return Err(PyValueError::new_err("CSV ended before the split boundary"));
                     }
                     break;
                 }
-                Err(error) => return Err(read_error(&self.path, self.reader.line, error)),
+                Err(error) => return Err(read_error(&self.path, input.reader.line, error)),
             };
-            if let Some(remaining) = &mut self.remaining {
+            if let Some(remaining) = &mut input.remaining {
                 *remaining -= 1;
             }
             self.columns
-                .read(&row, &mut self.row_values)
+                .read(&row, &mut input.row_values)
                 .map_err(|message| invalid(&self.path, row.line, message))?;
             let timestamp = self
                 .columns
                 .time
                 .map(|col| {
-                    times::parse(row.field(col), &mut self.awareness)
+                    times::parse(row.field(col), &mut input.awareness)
                         .map_err(|error| invalid(&self.path, row.line, error))
                 })
                 .transpose()?;
-            let keep = self.position < self.size;
-            self.position = (self.position + 1) % self.stride;
+            let keep = input.position < self.size;
+            input.position = (input.position + 1) % self.stride;
             if keep {
-                self.data.extend_from_slice(&self.row_values);
+                rows.data.try_reserve(width).map_err(allocation_error)?;
+                rows.data.extend_from_slice(&input.row_values);
                 if !self.chart_columns.is_empty() {
-                    self.prices
-                        .extend(self.chart_columns.iter().map(|&i| self.row_values[i]));
+                    rows.prices
+                        .try_reserve(self.chart_columns.len())
+                        .map_err(allocation_error)?;
+                    rows.prices
+                        .extend(self.chart_columns.iter().map(|&i| input.row_values[i]));
                 }
                 if let Some(value) = timestamp.filter(|_| {
                     self.style.time_based()
                         && (self.columns.ohlc.is_some() || !self.columns.lines.is_empty())
                 }) {
-                    self.dates.push(value);
+                    rows.dates.try_reserve(1).map_err(allocation_error)?;
+                    rows.dates.push(value);
                 }
             }
         }
-        let rows = self.data.len() / width;
-        if rows < self.size || (self.drop_last && rows < self.limit) {
-            return Ok(0);
-        }
-        self.count = (rows - self.size) / step + 1;
-        let used = self.size + (self.count - 1) * step;
-        self.data.truncate(used * width);
-        if !self.chart_columns.is_empty() {
-            self.prices.truncate(used * self.chart_columns.len());
-        }
-        self.dates.truncate(used);
-        Ok(self.count)
+        Ok(())
     }
 
     fn labels(
@@ -170,7 +185,7 @@ impl CsvStream {
         candles: usize,
     ) -> Option<TimeLabels> {
         (use_axis && self.columns.time.is_some() && self.style.time_based()).then(|| {
-            self.dates[start..]
+            self.rows.dates[start..]
                 .windows(candles)
                 .step_by(self.step())
                 .take(self.count)
@@ -188,6 +203,7 @@ impl CsvStream {
             use_axis,
             time_labels: labels.as_deref(),
             window_stride: Some(self.step()),
+            paired_images: false,
             style: Some(&self.style),
         }
     }
@@ -247,42 +263,103 @@ impl CsvStream {
         }
         Ok(Self {
             path,
-            reader,
-            row_values: vec![0.0; columns.width()],
+            input: Some(Input {
+                reader,
+                row_values: vec![0.0; columns.width()],
+                position: 0,
+                awareness: None,
+                remaining: None,
+            }),
+            rows: Arc::default(),
+            start: 0,
             chart_columns,
             style,
-            prices: Vec::new(),
             columns,
             size,
             stride,
             limit,
             drop_last,
-            position: 0,
-            awareness: None,
-            data: Vec::new(),
-            dates: Vec::new(),
             count: 0,
-            remaining: None,
         })
     }
 
+    /// Build a complete snapshot before publishing it. No reader or writable
+    /// output array is retained by the cache.
+    fn cache_rows(&mut self, py: Python<'_>) -> PyResult<()> {
+        if self.input.is_none() || !self.rows.data.is_empty() {
+            return Err(PyValueError::new_err("expected a fresh CSV reader"));
+        }
+        py.detach(|| -> PyResult<()> {
+            self.read_rows(usize::MAX)?;
+            let rows = Arc::get_mut(&mut self.rows).expect("reader owns its rows");
+            rows.data.shrink_to_fit();
+            rows.prices.shrink_to_fit();
+            rows.dates.shrink_to_fit();
+            Ok(())
+        })?;
+        self.input = None;
+        Ok(())
+    }
+
+    fn cached_iter(&self) -> PyResult<Self> {
+        if self.input.is_some() {
+            return Err(PyValueError::new_err("expected cached rows"));
+        }
+        Ok(Self {
+            path: self.path.clone(),
+            input: None,
+            rows: Arc::clone(&self.rows),
+            start: 0,
+            columns: self.columns.clone(),
+            size: self.size,
+            stride: self.stride,
+            limit: self.limit,
+            drop_last: self.drop_last,
+            chart_columns: self.chart_columns.clone(),
+            style: self.style.clone(),
+            count: 0,
+        })
+    }
+
+    fn cache_nbytes(&self) -> usize {
+        (self.rows.data.capacity() + self.rows.prices.capacity()) * size_of::<f64>()
+            + self.rows.dates.capacity() * size_of::<NaiveDateTime>()
+    }
+
     fn advance(&mut self, py: Python<'_>) -> PyResult<usize> {
-        py.detach(|| self.fill())
+        let step = self.step();
+        let consumed = self.count * step;
+        self.count = 0;
+        let width = self.columns.width();
+        if self.input.is_some() {
+            py.detach(|| self.read_rows_batch(consumed))?;
+        } else {
+            self.start += consumed;
+        }
+        let available = (self.rows.data.len() / width - self.start).min(self.limit);
+        if available >= self.size && (!self.drop_last || available == self.limit) {
+            self.count = (available - self.size) / step + 1;
+        }
+        Ok(self.count)
     }
 
     /// Scan a dedicated stream once. Do not fit, aggregate, or even parse
     /// numeric values from held-out partitions while planning the splits.
     fn split_index(&mut self, py: Python<'_>) -> PyResult<(usize, Vec<Checkpoint>)> {
         py.detach(|| {
+            let input = self
+                .input
+                .as_mut()
+                .ok_or_else(|| PyValueError::new_err("expected a CSV reader"))?;
             let mut rows = 0;
-            let mut checkpoints = vec![(0, self.reader.offset, self.reader.line)];
+            let mut checkpoints = vec![(0, input.reader.offset, input.reader.line)];
             let mut previous = None;
             let mut awareness = None;
-            while self.remaining != Some(rows) {
-                let row = match self.reader.read() {
+            while input.remaining != Some(rows) {
+                let row = match input.reader.read() {
                     Ok(Some(row)) => row,
                     Ok(None) => break,
-                    Err(error) => return Err(read_error(&self.path, self.reader.line, error)),
+                    Err(error) => return Err(read_error(&self.path, input.reader.line, error)),
                 };
                 self.columns
                     .check_width(&row)
@@ -301,7 +378,7 @@ impl CsvStream {
                 }
                 rows += 1;
                 if rows % BLOCK_ROWS == 0 {
-                    checkpoints.push((rows, self.reader.offset, self.reader.line));
+                    checkpoints.push((rows, input.reader.offset, input.reader.line));
                 }
             }
             Ok((rows, checkpoints))
@@ -318,27 +395,31 @@ impl CsvStream {
         skip: usize,
         count: usize,
     ) -> PyResult<()> {
-        if !self.data.is_empty() || self.count != 0 || skip >= BLOCK_ROWS {
+        let input = self
+            .input
+            .as_mut()
+            .ok_or_else(|| PyValueError::new_err("expected a CSV reader"))?;
+        if !self.rows.data.is_empty() || self.count != 0 || skip >= BLOCK_ROWS {
             return Err(PyValueError::new_err(
                 "expected a fresh stream and valid checkpoint",
             ));
         }
         py.detach(|| {
-            if offset != self.reader.offset {
+            if offset != input.reader.offset {
                 let mut file = File::open(&self.path)?;
                 file.seek(SeekFrom::Start(offset))?;
-                self.reader = Records::at(BufReader::with_capacity(64 * 1024, file), offset, line);
+                input.reader = Records::at(BufReader::with_capacity(64 * 1024, file), offset, line);
             }
             for _ in 0..skip {
-                match self.reader.read() {
+                match input.reader.read() {
                     Ok(Some(_)) => (),
                     Ok(None) => {
                         return Err(PyValueError::new_err("CSV ended before the split boundary"))
                     }
-                    Err(error) => return Err(read_error(&self.path, self.reader.line, error)),
+                    Err(error) => return Err(read_error(&self.path, input.reader.line, error)),
                 }
             }
-            self.remaining = Some(count);
+            input.remaining = Some(count);
             Ok(())
         })
     }
@@ -419,7 +500,7 @@ impl CsvStream {
             .transpose()
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         forecast.write(
-            &self.data,
+            &self.rows.data[self.start * self.columns.width()..],
             self.columns.width(),
             self.step(),
             lookback,
@@ -457,12 +538,13 @@ impl CsvStream {
         Ok(array.into_pyarray(py))
     }
 
-    #[pyo3(signature = (out, use_axis, future=false))]
+    #[pyo3(signature = (out, use_axis, future=false, paired_images=false))]
     fn render_into(
         &self,
         mut out: PyReadwriteArray4<'_, u8>,
         use_axis: bool,
         future: bool,
+        paired_images: bool,
     ) -> PyResult<()> {
         let (prices, start, candles) = self.image_data(future)?;
         let (batch, height, width, channels) = out.as_array().dim();
@@ -482,7 +564,10 @@ impl CsvStream {
             height,
             width,
             pixels,
-            self.options(use_axis, &labels),
+            renderer::RenderOptions {
+                paired_images,
+                ..self.options(use_axis, &labels)
+            },
         )
         .map_err(to_python_error)
     }

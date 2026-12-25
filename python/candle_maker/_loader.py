@@ -1,4 +1,4 @@
-"""Bounded-memory CSV input for image and time-series batches."""
+"""Streaming or cached CSV input for image and time-series batches."""
 
 from bisect import bisect_right
 from collections.abc import Iterator, Sequence
@@ -9,6 +9,7 @@ from numbers import Real
 from operator import index, itemgetter
 from os import PathLike
 from pathlib import Path
+from threading import Lock
 from typing import Literal, NamedTuple
 
 import numpy as np
@@ -45,6 +46,18 @@ class _Partition:
 def _stamp(path: Path) -> _FileStamp:
     info = path.stat()
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+class _Cache:
+    """Local to one immutable loader. Pickled workers start with an empty cache."""
+
+    def __init__(self):
+        self.lock = Lock()
+        self.stamp: _FileStamp | None = None
+        self.entries: dict[bool, _native.CsvStream] = {}
+
+    def __reduce__(self):
+        return type(self), ()
 
 
 def _ratios(values: Sequence[float]) -> tuple[Fraction, ...]:
@@ -92,6 +105,9 @@ class DataLoader:
     non-time columns in CSV order. Targets default to the selected features.
     Call resolve_columns() to inspect the two selections before iteration.
     Use split() to partition source rows before building windows in any mode.
+    With cache=True, the first pass parses the entire selected partition into
+    Rust memory before yielding. Later passes reuse those rows until the file
+    changes or clear_cache() is called. Outputs are always generated on demand.
 
     Each iteration starts at the first row of the loader. Window starts are
     separated by stride rows. Only complete windows are emitted. Set
@@ -127,6 +143,8 @@ class DataLoader:
     time_column: str | None = None
     drop_last: bool = False
     reuse_buffer: bool = False
+    cache: bool = False
+    _cache: _Cache | None = field(init=False, default=None, repr=False, compare=False)
     _partition: _Partition | None = field(default=None, repr=False)
     _chart: Chart = field(init=False, repr=False, compare=False)
 
@@ -169,11 +187,13 @@ class DataLoader:
             if value < 1:
                 raise ValueError(f"{name} must be a positive integer")
             object.__setattr__(self, name, value)
-        for name in ("use_axis", "drop_last", "reuse_buffer"):
+        for name in ("use_axis", "drop_last", "reuse_buffer", "cache"):
             value = getattr(self, name)
             if not isinstance(value, (bool, np.bool_)):
                 raise TypeError(f"{name} must be a boolean")
             object.__setattr__(self, name, bool(value))
+        if self.cache:
+            object.__setattr__(self, "_cache", _Cache())
         if self.horizon is None and (self.image_window in ("horizon", "both")
                                      or self.feature_columns is not None or self.target_columns is not None):
             raise ValueError("forecast images and column selections require a horizon")
@@ -199,7 +219,7 @@ class DataLoader:
             object.__setattr__(self, "feature_columns", features)
             object.__setattr__(self, "target_columns", targets)
 
-    def _stream(self, *, raw_ohlc: bool = False) -> _native.CsvStream:
+    def _open_stream(self, *, raw_ohlc: bool = False) -> _native.CsvStream:
         part = self._partition
         if part is not None and _stamp(self.path) != part.stamp:
             raise ValueError("CSV changed after splitting. Create new splits from the original loader.")
@@ -214,6 +234,41 @@ class DataLoader:
         if part is not None:
             stream.select_rows(part.offset, part.line, part.skip, len(part.rows))
         return stream
+
+    def _stream(self, *, raw_ohlc: bool = False) -> _native.CsvStream:
+        cache = self._cache
+        if cache is None:
+            return self._open_stream(raw_ohlc=raw_ohlc)
+        # Line plots may not contain the OHLC columns requested by iter_ohlc().
+        raw = raw_ohlc and self.plot_type == "line"
+        with cache.lock:
+            stamp = _stamp(self.path)
+            if stamp != cache.stamp:
+                cache.entries.clear()
+                cache.stamp = stamp
+            if raw not in cache.entries:
+                stream = self._open_stream(raw_ohlc=raw)
+                stream.cache_rows()
+                if _stamp(self.path) != stamp:
+                    raise ValueError("CSV changed while caching. Retry on a stable file.")
+                cache.entries[raw] = stream
+            return cache.entries[raw].cached_iter()
+
+    @property
+    def cache_nbytes(self) -> int:
+        """Bytes reserved for cached row arrays, excluding active output buffers."""
+        cache = self._cache
+        if cache is None:
+            return 0
+        with cache.lock:
+            return sum(stream.cache_nbytes() for stream in cache.entries.values())
+
+    def clear_cache(self) -> None:
+        """Discard cached rows. Active iterators retain their own snapshot."""
+        cache = self._cache
+        if cache is not None:
+            with cache.lock:
+                cache.entries.clear()
 
     @property
     def row_range(self) -> range | None:
@@ -246,7 +301,7 @@ class DataLoader:
         if gap < 0:
             raise ValueError("gap must be a nonnegative integer")
         stamp = _stamp(self.path)
-        total, checkpoints = self._stream().split_index()
+        total, checkpoints = self._open_stream().split_index()
         if stamp != _stamp(self.path):
             raise ValueError("CSV changed while splitting. Retry on a stable file.")
         available = total - 2 * gap
@@ -268,7 +323,7 @@ class DataLoader:
         """Read the header and return (feature names, target names) in array order."""
         if self.horizon is None:
             raise ValueError("resolve_columns() requires a forecast, e.g. output_type='ts'")
-        features, targets = self._stream().forecast_columns()
+        features, targets = self._open_stream().forecast_columns()
         return tuple(features), tuple(targets)
 
     def iter_ohlc(self, window: Literal["lookback", "horizon"] = "lookback") -> Iterator[_Numeric]:
@@ -299,7 +354,7 @@ class DataLoader:
                 if future not in charts:
                     charts[future] = np.empty((count, self.height, self.width, 3), dtype=np.uint8)
                 images = charts[future][:count]
-                stream.render_into(images, self.use_axis, future)
+                stream.render_into(images, self.use_axis, future, x_image and y_image)
             else:
                 images = stream.render(self.height, self.width, self.use_axis, future)
             return images if values is None else (values, images)
