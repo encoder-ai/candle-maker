@@ -1,4 +1,5 @@
 mod axis;
+mod loader;
 mod renderer;
 
 use numpy::{ndarray::Array4, IntoPyArray, PyArray4, PyReadonlyArray3, PyReadwriteArray4};
@@ -38,6 +39,7 @@ fn render<'py>(
                 renderer::RenderOptions {
                     use_axis,
                     time_labels: time_labels.as_deref(),
+                    ..Default::default()
                 },
             )
         })
@@ -92,6 +94,7 @@ fn render_into(
         renderer::RenderOptions {
             use_axis,
             time_labels: time_labels.as_deref(),
+            ..Default::default()
         },
     )
     .map_err(to_python_error)
@@ -99,6 +102,7 @@ fn render_into(
 
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<loader::CsvStream>()?;
     module.add_function(wrap_pyfunction!(render, module)?)?;
     module.add_function(wrap_pyfunction!(render_into, module)?)?;
     Ok(())
