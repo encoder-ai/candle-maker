@@ -125,7 +125,7 @@ impl Columns {
         self.numeric.len()
     }
 
-    pub fn read(&self, row: &Record<'_>, values: &mut [f64]) -> Result<(), String> {
+    pub fn check_width(&self, row: &Record<'_>) -> Result<(), String> {
         if row.len() != self.count {
             return Err(format!(
                 "expected {} fields, found {}",
@@ -133,6 +133,11 @@ impl Columns {
                 row.len()
             ));
         }
+        Ok(())
+    }
+
+    pub fn read(&self, row: &Record<'_>, values: &mut [f64]) -> Result<(), String> {
+        self.check_width(row)?;
         for (i, (value, &col)) in values.iter_mut().zip(&self.numeric).enumerate() {
             *value = row.field(col).trim().parse().map_err(|_| {
                 format!("invalid number in column {} ('{}')", col + 1, self.names[i])

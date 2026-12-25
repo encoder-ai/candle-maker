@@ -14,6 +14,8 @@ accept numeric arrays or candle dictionaries. No GPU or plotting framework is ne
 
 See [forecasting from ETTm1](#forecasting-from-ettm1) for a multivariate
 CSV without candle columns. Only `output_type="ts"` accepts these files.
+Both modes support [train, validation, and test splits](#train-validation-and-test-splits)
+with disjoint source rows.
 
 ## Install
 
@@ -93,8 +95,8 @@ rows and the single closing price 15.
   no candle-specific price rules, normalization, or imputation.
 - **Alignment.** `window_size` defaults to 64 and `horizon` to 1. Both count
   rows in file order. Optional `time_column` validates ISO timestamps without
-  sorting or resampling. A missing hour does not insert a row. Split training
-  and evaluation data chronologically before creating overlapping windows.
+  sorting or resampling. A missing hour does not insert a row. Use
+  [`loader.split()`](#train-validation-and-test-splits) before training.
 - **Batching.** With `N` rows, the number of complete pairs is
   `max(0, 1 + (N - window_size - horizon) // stride)`. A short final batch
   is returned unless `drop_last=True`. A partial horizon is never padded.
@@ -218,6 +220,68 @@ stride gaps. Malformed prices, inconsistent OHLC, and invalid timestamps
 raise `ValueError` with the path and line number when the reader reaches them.
 Use comma-separated fields, double quotes for escaping, and decimal or
 scientific notation for prices.
+
+## Train, validation, and test splits
+
+`loader.split()` divides the CSV chronologically **before** building windows.
+The default is 70% training, 15% validation, and 15% test. A forecast's
+lookback and entire horizon must fit in the same split. An image and its
+underlying OHLC window follow the same rule. Windows can overlap within a
+split, but no source row is shared across splits.
+
+```python
+from candle_maker import DataLoader
+
+series = DataLoader(
+    "sample_data/ETTm1.csv", output_type="ts", time_column="date",
+    window_size=96, horizon=96, target_columns="OT",
+)
+train, validation, test = series.split()
+print(train.row_range, train.sample_count)  # range(0, 48776) 48585
+for X, y in train:
+    print(X.shape, y.shape)
+
+charts = DataLoader(
+    "sample_data/BTCUSDT-1h.csv", output_type="image",
+    time_column="open_time", window_size=64,
+)
+splits = charts.split((0.8, 0.1, 0.1), gap=24)
+for images in splits.validation:
+    print(images.shape)
+```
+
+The result is a `DataSplits` tuple with three independent, reusable loaders.
+The original loader still reads the whole file. In image mode,
+`splits.test.iter_ohlc()` returns the exact windows used for test images.
+
+- Set `time_column` to reject duplicate or decreasing timestamps during
+  splitting. Times with offsets are compared in UTC. Without `time_column`,
+  the loader trusts file order, so supply a chronologically ordered CSV.
+- `gap` leaves that many data rows unused at **each** boundary (default 0).
+  After reserving both gaps, the loader rounds training and validation
+  counts down and assigns the remainder to test. Ratios must be positive
+  and sum to one.
+- `row_range` is a zero-based Python range of CSV data records, excluding
+  the header and blank lines. `sample_count` includes only emitted samples.
+  Stride starts over at each split and `drop_last` applies independently.
+  A split too short for a full sample yields no batches. Both properties
+  are `None` on the original loader.
+
+Rust scans the CSV once to count records, check its structure and any
+configured timestamps, and save file positions for subsequent passes.
+Numeric values are validated as each split streams. Keep the CSV unchanged
+while using these loaders and call `split()` again after updating the file.
+Fit any scalers or imputers on training data alone and ensure input features
+use only information available at prediction time.
+
+With the default ratios, stride 1, and no gaps, the local sample files
+produced the following counts. The last column counts windows excluded
+because they would cross a split boundary.
+
+| Sample and window | Train | Validation | Test | Excluded |
+| --- | ---: | ---: | ---: | ---: |
+| ETTm1, 96 input rows and 96 OT targets | 48,585 | 10,261 | 10,261 | 382 |
+| BTCUSDT-1h, 64 candles per image | 47,641 | 10,159 | 10,160 | 126 |
 
 ## CSV streaming performance
 

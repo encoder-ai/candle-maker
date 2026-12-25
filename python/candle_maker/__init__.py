@@ -8,12 +8,12 @@ from typing import TypedDict
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
-from ._loader import DataLoader
+from ._loader import DataLoader, DataSplits
 from ._native import render as _render
 from ._native import render_into as _render_into
 from ._timestamps import normalize_time as _normalize_time, time_ticks as _time_ticks
 
-__all__ = ["Candle", "DataLoader", "render", "render_into"]
+__all__ = ["Candle", "DataLoader", "DataSplits", "render", "render_into"]
 
 
 class _CandleFields(TypedDict):

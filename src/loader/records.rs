@@ -9,6 +9,8 @@ const MAX_FIELD_CHARS: usize = 131_072; // Match csv.reader's default.
 pub(super) struct Records<R: BufRead> {
     input: Peekable<Bytes<R>>,
     pub line: usize,
+    /// Logical byte position, excluding any read-ahead by BufReader or peek().
+    pub offset: u64,
     bytes: Vec<u8>,
     ends: Vec<usize>,
 }
@@ -35,15 +37,21 @@ fn invalid(message: &str) -> io::Error {
 
 impl<R: BufRead> Records<R> {
     pub fn new(mut input: R) -> io::Result<Self> {
-        if input.fill_buf()?.starts_with(b"\xef\xbb\xbf") {
+        let bom = input.fill_buf()?.starts_with(b"\xef\xbb\xbf");
+        if bom {
             input.consume(3);
         }
-        Ok(Self {
+        Ok(Self::at(input, if bom { 3 } else { 0 }, 0))
+    }
+
+    pub fn at(input: R, offset: u64, line: usize) -> Self {
+        Self {
             input: input.bytes().peekable(),
-            line: 0,
+            line,
+            offset,
             bytes: Vec::new(),
             ends: Vec::new(),
-        })
+        }
     }
 
     pub fn read(&mut self) -> io::Result<Option<Record<'_>>> {
@@ -65,9 +73,11 @@ impl<R: BufRead> Records<R> {
                 new_line = false;
             }
             let mut byte = byte?;
+            self.offset += 1;
             if matches!(byte, b'\r' | b'\n') {
                 if byte == b'\r' && matches!(self.input.peek(), Some(Ok(b'\n'))) {
                     self.input.next();
+                    self.offset += 1;
                     if matches!(state, Quoted) {
                         self.bytes.push(b'\r');
                         byte = b'\n';
@@ -152,6 +162,21 @@ mod tests {
         let row = reader.read().unwrap().unwrap();
         assert_eq!((row.line, row.field(2)), (6, "5"));
         assert!(reader.read().unwrap().is_none());
+    }
+
+    #[test]
+    fn checkpoints_resume_after_cr_peek_and_multiline_utf8() {
+        let input = "\u{feff}name,id\rα,1\r\n\n\"β\nγ\",2\rδ,3".as_bytes();
+        let mut reader = Records::new(BufReader::with_capacity(4, input)).unwrap();
+        for (name, line) in [("name", 1), ("α", 2), ("β\nγ", 5), ("δ", 6)] {
+            let offset = reader.offset;
+            let mut resumed = Records::at(&input[offset as usize..], offset, reader.line);
+            let row = resumed.read().unwrap().unwrap();
+            assert_eq!((row.field(0), row.line), (name, line));
+            reader.read().unwrap().unwrap();
+            assert_eq!(resumed.offset, reader.offset);
+        }
+        assert_eq!(reader.offset as usize, input.len());
     }
 
     #[test]

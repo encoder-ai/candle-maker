@@ -1,11 +1,15 @@
 """Bounded-memory CSV input for image and time-series batches."""
 
+from bisect import bisect_right
 from collections.abc import Iterator, Sequence
-from dataclasses import KW_ONLY, dataclass
-from operator import index
+from dataclasses import KW_ONLY, dataclass, field, replace
+from fractions import Fraction
+from math import isclose
+from numbers import Real
+from operator import index, itemgetter
 from os import PathLike
 from pathlib import Path
-from typing import Literal
+from typing import Literal, NamedTuple
 
 import numpy as np
 from numpy.typing import NDArray
@@ -15,6 +19,44 @@ from . import _native
 
 _OHLC = ("open", "high", "low", "close")
 _SeriesBatch = tuple[NDArray[np.float64], NDArray[np.float64]]
+_FileStamp = tuple[int, int, int, int]
+
+
+class DataSplits(NamedTuple):
+    """Chronological loaders, also unpackable as train, validation, test."""
+
+    train: "DataLoader"
+    validation: "DataLoader"
+    test: "DataLoader"
+
+
+@dataclass(frozen=True, slots=True)
+class _Partition:
+    rows: range
+    offset: int
+    line: int
+    skip: int
+    stamp: _FileStamp
+
+
+def _stamp(path: Path) -> _FileStamp:
+    info = path.stat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def _ratios(values: Sequence[float]) -> tuple[Fraction, ...]:
+    if not isinstance(values, Sequence) or len(values) != 3:
+        raise ValueError("ratios must contain train, validation and test fractions")
+    if any(isinstance(v, (bool, np.bool_)) or not isinstance(v, Real) for v in values):
+        raise TypeError("ratios must be real numbers")
+    if not all(0 < v < 1 for v in values):
+        raise ValueError("ratios must be positive and sum to 1")
+    # Decimal inputs such as 0.7 should give exactly 63 out of 90 rows.
+    parts = tuple(Fraction(str(v)) for v in values)
+    total = sum(parts)
+    if not isclose(total, 1.0, abs_tol=1e-7):
+        raise ValueError("ratios must be positive and sum to 1")
+    return tuple(part / total for part in parts)
 
 
 def _names(value: Sequence[str], option: str) -> tuple[str, ...]:
@@ -38,8 +80,9 @@ class DataLoader:
     Forecasts use OHLC when all four columns exist. Otherwise they use the
     non-time columns in CSV order. Targets default to the selected features.
     Call resolve_columns() to inspect the two selections before iteration.
+    Use split() to partition source rows before building windows in either mode.
 
-    Each iteration opens the file from the beginning. Window starts are
+    Each iteration starts at the first row of the loader. Window starts are
     separated by stride rows. Only complete windows are emitted. Set
     drop_last to omit a short final batch, or reuse_buffer to overwrite
     the same output arrays on each step. Use iter_ohlc() in image mode for raw windows.
@@ -61,6 +104,7 @@ class DataLoader:
     time_column: str | None = None
     drop_last: bool = False
     reuse_buffer: bool = False
+    _partition: _Partition | None = field(default=None, repr=False)
 
     def __post_init__(self):
         object.__setattr__(self, "path", Path(self.path))
@@ -106,13 +150,68 @@ class DataLoader:
             object.__setattr__(self, "target_columns", targets)
 
     def _stream(self) -> _native.CsvStream:
+        part = self._partition
+        if part is not None and _stamp(self.path) != part.stamp:
+            raise ValueError("CSV changed after splitting. Create new splits from the original loader.")
         forecast = None
         if self.output_type == "ts":
             forecast = (self.horizon, self.feature_columns, self.target_columns)
-        return _native.CsvStream(
+        stream = _native.CsvStream(
             self.path, self.window_size, self.batch_size, self.stride,
             self.drop_last, self.time_column, forecast,
         )
+        if part is not None:
+            stream.select_rows(part.offset, part.line, part.skip, len(part.rows))
+        return stream
+
+    @property
+    def row_range(self) -> range | None:
+        """Zero-based source rows in this split, or None for an unsplit loader."""
+        return self._partition.rows if self._partition is not None else None
+
+    @property
+    def sample_count(self) -> int | None:
+        """Samples emitted per pass after drop_last, or None for an unsplit loader."""
+        rows = self.row_range
+        if rows is None:
+            return None
+        span = self.window_size + (self.horizon if self.output_type == "ts" else 0)
+        count = max(0, 1 + (len(rows) - span) // self.stride)
+        return count - count % self.batch_size if self.drop_last else count
+
+    def split(self, ratios: Sequence[float] = (0.7, 0.15, 0.15), *, gap: int = 0) -> DataSplits:
+        """Divide raw CSV rows into disjoint train, validation and test loaders.
+
+        Reserve gap unused rows at each boundary, then allocate the remaining
+        rows by ratio, rounding train and validation down. Test gets the rest.
+        Only whole windows (including every target) inside a split are emitted.
+        Set time_column to enforce strictly increasing timestamps. Otherwise
+        the CSV must already be in chronological order. Keep the CSV unchanged.
+        """
+        train, validation, _ = _ratios(ratios)
+        if isinstance(gap, (bool, np.bool_)):
+            raise TypeError("gap must be a nonnegative integer")
+        gap = index(gap)
+        if gap < 0:
+            raise ValueError("gap must be a nonnegative integer")
+        stamp = _stamp(self.path)
+        total, checkpoints = self._stream().split_index()
+        if stamp != _stamp(self.path):
+            raise ValueError("CSV changed while splitting. Retry on a stable file.")
+        available = total - 2 * gap
+        if available < 0:
+            raise ValueError("two gaps exceed the number of source rows")
+        first = int(available * train)
+        second = first + gap + int(available * validation)
+        origin = 0 if self._partition is None else self._partition.rows.start
+
+        def part(start: int, stop: int) -> DataLoader:
+            i = bisect_right(checkpoints, start, key=itemgetter(0)) - 1
+            row, offset, line = checkpoints[i]
+            rows = range(origin + start, origin + stop)
+            return replace(self, _partition=_Partition(rows, offset, line, start - row, stamp))
+
+        return DataSplits(part(0, first), part(first + gap, second), part(second + gap, total))
 
     def resolve_columns(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
         """Read the header and return (feature names, target names) in array order."""
