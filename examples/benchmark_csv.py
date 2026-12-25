@@ -51,7 +51,7 @@ def main():
     parser.add_argument("--output-type", choices=["ts", "image"], default="image")
     parser.add_argument("--candles", "--window-size", type=int, default=64)
     parser.add_argument("--horizon", type=int, default=1)
-    parser.add_argument("--features", nargs="+", help="ordered numeric feature columns")
+    parser.add_argument("--features", nargs="+", help="ordered numeric features (default: OHLC if present, otherwise non-time columns)")
     parser.add_argument("--targets", nargs="+", help="ordered numeric target columns")
     parser.add_argument("--stride", type=int, default=1)
     parser.add_argument("--batch-size", type=int, default=256)
@@ -110,12 +110,12 @@ def main():
     if args.compare_python:
         print(f"Speedup: {rates['rust'] / rates['python']:.2f}x")
     if args.json:
-        if forecast:
-            options.update(feature_columns=loaders["rust"].feature_columns,
-                           target_columns=loaders["rust"].target_columns)
         report = dict(csv=args.csv.name, options=options, ohlc_only=args.ohlc_only,
                       python=platform.python_version(), numpy=np.__version__, platform=platform.platform(),
                       count=count, verified=args.compare_python, seconds=durations, samples_per_second=rates)
+        if forecast:
+            features, targets = loaders["rust"].resolve_columns()
+            report["resolved_columns"] = dict(features=features, targets=targets)
         args.json.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
 

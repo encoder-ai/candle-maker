@@ -188,6 +188,19 @@ impl CsvStream {
         py.detach(|| self.fill())
     }
 
+    fn forecast_columns(&self) -> PyResult<(Vec<String>, Vec<String>)> {
+        let forecast = self
+            .columns
+            .forecast
+            .as_ref()
+            .ok_or_else(|| PyValueError::new_err("expected output_type='ts'"))?;
+        let names = &self.columns.names;
+        Ok((
+            names[..forecast.features].to_vec(),
+            forecast.targets.iter().map(|&i| names[i].clone()).collect(),
+        ))
+    }
+
     fn ohlc<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray3<f64>>> {
         self.image_mode()?;
         let mut flat = Vec::new();

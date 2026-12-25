@@ -19,13 +19,25 @@ class PythonForecastLoader(DataLoader):
         needed = size + (self.batch_size - 1) * step
         with self.path.open(encoding="utf-8-sig", newline="") as stream:
             reader = csv.reader(stream, strict=True)
-            header = [s.strip().casefold() for s in next(row for row in reader if row)]
-            features = [_column(header, name) for name in self.feature_columns]
-            targets = [_column(header, name) for name in self.target_columns]
+            fields = next((row for row in reader if row), [])
+            header = [s.strip().casefold() for s in fields]
+            time = _column(header, self.time_column) if self.time_column else None
+            names = self.feature_columns
+            if names is None:
+                ohlc = ("open", "high", "low", "close")
+                if all(name in header for name in ohlc):
+                    names = ohlc
+                elif time is not None:
+                    names = [name for i, name in enumerate(header) if i != time]
+                else:
+                    names = [name for name in header if name not in ("date", "datetime", "time", "timestamp")]
+            if not names or not all(names):
+                raise ValueError("forecast requires nonempty numeric columns")
+            features = [_column(header, name) for name in names]
+            targets = [_column(header, name) for name in (self.target_columns or names)]
             selected = list(dict.fromkeys(features + targets))
             select = itemgetter(*selected)
             target_indices = [selected.index(i) for i in targets]
-            time = _column(header, self.time_column) if self.time_column else None
 
             def records():
                 awareness = None

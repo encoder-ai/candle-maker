@@ -12,6 +12,9 @@ and builds overlapping windows one batch at a time.
 For data already in memory, [`render()` and `render_into()`](#render-in-memory-data)
 accept numeric arrays or candle dictionaries. No GPU or plotting framework is needed.
 
+See [forecasting from ETTm1](#forecasting-from-ettm1) for a multivariate
+CSV without candle columns. Only `output_type="ts"` accepts these files.
+
 ## Install
 
 Requires **Python 3.10+**, **Rust 1.83+**, and a native compiler/linker.
@@ -80,11 +83,12 @@ the second pair uses rows 2–65 and 66–77. For the three example rows,
 set `window_size=2` and `horizon=1`. The first pair then contains two OHLC
 rows and the single closing price 15.
 
-- **Columns.** Features default to open, high, low, close. Targets default to
-  the feature columns in the same order. Supply one name or a sequence for
-  either setting. A column can appear on both sides. A single target keeps
-  its final dimension of size 1. For a sensor CSV, for example, use
-  `feature_columns=["temperature", "humidity"]` and `target_columns="temperature"`.
+- **Columns.** If the header contains open, high, low, and close, those four
+  columns remain the default features in that order. Otherwise the loader
+  selects non-time columns in CSV order. Targets default to the selected
+  features. Supply one name or a sequence to override either selection.
+  A column can appear on both sides. A single target keeps its final
+  dimension of size 1.
   Forecast mode requires finite numbers in selected columns and applies
   no candle-specific price rules, normalization, or imputation.
 - **Alignment.** `window_size` defaults to 64 and `horizon` to 1. Both count
@@ -98,6 +102,53 @@ rows and the single closing price 15.
   `reuse_buffer=True` overwrites both buffers on the next step. Copy any
   arrays you retain or send to an asynchronous consumer. A new loop over
   the loader opens a fresh pass with separate buffers.
+
+### Forecasting from ETTm1
+
+The ETTm1 file has a `date` column and seven measurements at 15-minute
+intervals. To use one day of history to predict the next day of `OT`, use
+96 rows on each side.
+
+```python
+from candle_maker import DataLoader
+
+loader = DataLoader(
+    "sample_data/ETTm1.csv",
+    output_type="ts",
+    window_size=96,
+    horizon=96,
+    target_columns="OT",
+    batch_size=256,
+)
+
+print(loader.resolve_columns())
+# (('HUFL', 'HULL', 'MUFL', 'MULL', 'LUFL', 'LULL', 'OT'), ('OT',))
+for X, y in loader:
+    print(X.shape, y.shape)  # (B, 96, 7), (B, 96, 1)
+```
+
+| Forecast task | Column settings | Input → target channels |
+| --- | --- | --- |
+| All measurements | Omit both selections | 7 → 7 |
+| Predict OT from all measurements, including past OT | `target_columns="OT"` | 7 → 1 |
+| Predict OT from its own history | `feature_columns="OT"` | 1 → 1 |
+| Predict OT from two other series | `feature_columns=["HUFL", "HULL"], target_columns="OT"` | 2 → 1 |
+
+With automatic selection on a non-OHLC file, the loader treats `date`,
+`datetime`, `time`, and `timestamp` as metadata. Set `time_column="date"`
+to validate ISO timestamps as well. If you name a time column explicitly,
+only that column is excluded automatically. Use `feature_columns` to skip
+text metadata, select a subset, or include a numeric channel named `time`.
+All selected values must be finite. A malformed value raises an error with
+its line and column, so the set of channels stays constant across batches.
+
+`resolve_columns()` reads the header on demand and returns the feature and
+target names in array order. Each pass resolves the header again.
+
+On the local ETTm1 file the example produced 69,489 pairs. With
+`reuse_buffer=True`, the Rust loader delivered **1,318,354 pairs/s**,
+5.40× the streaming Python and NumPy reference on the same machine.
+See [ETTm1 validation and benchmarks](docs/benchmarks/ettm1.md).
 
 ## Stream images from a CSV
 
