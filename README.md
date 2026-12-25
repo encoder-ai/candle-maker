@@ -2,19 +2,22 @@
 
 `DataLoader` streams a CSV into NumPy batches for forecasting or
 candlestick rendering. Rust reads the file, validates the selected columns,
-and builds overlapping windows one batch at a time.
+and builds overlapping windows one batch at a time. For forecasting, choose
+numeric arrays, images, or both on each side of an `(X, y)` pair.
 
 | `output_type` | Input | Output per batch |
 | --- | --- | --- |
 | [`"ts"`](#stream-forecast-pairs) | Numeric time series | `(X, y)` with shapes `(B, lookback, features)` and `(B, horizon, targets)`, both `float64` |
-| [`"image"`](#stream-images-from-a-csv) (default) | OHLC candles | `(B, height, width, 3)` RGB images, `uint8` |
+| [`"image"`](#stream-images-from-a-csv) (default), no horizon | OHLC candles | `(B, height, width, 3)` RGB images, `uint8` |
+| [`"image"` with a horizon](#forecast-with-images) | OHLC candles | Images replace the input, the target, or both |
+| [`"both"`](#forecast-with-images) | OHLC candles | Images accompany the numeric input, target, or both |
 
 For data already in memory, [`render()` and `render_into()`](#render-in-memory-data)
 accept numeric arrays or candle dictionaries. No GPU or plotting framework is needed.
 
 See [forecasting from ETTm1](#forecasting-from-ettm1) for a multivariate
 CSV without candle columns. Only `output_type="ts"` accepts these files.
-Both modes support [train, validation, and test splits](#train-validation-and-test-splits)
+All modes support [train, validation, and test splits](#train-validation-and-test-splits)
 with disjoint source rows.
 
 ## Install
@@ -47,7 +50,7 @@ architecture with `python -m pip install path/to/package.whl`.
 
 ## Stream forecast pairs
 
-Give `DataLoader` a path to a UTF-8 CSV with a header. Both modes
+Give `DataLoader` a path to a UTF-8 CSV with a header. All modes
 match column names ignoring case and surrounding whitespace. For example,
 the first few lines of `prices.csv` might look like this.
 
@@ -152,9 +155,65 @@ On the local ETTm1 file the example produced 69,489 pairs. With
 5.40× the streaming Python and NumPy reference on the same machine.
 See [ETTm1 validation and benchmarks](docs/benchmarks/ettm1.md).
 
+## Forecast with images
+
+Set `image_window` to choose which rows to render. The default is
+`"lookback"`. Use `"horizon"` to render only the future rows or `"both"`
+to render two separate charts. The first item in each batch is always
+the input **X**. The second item is the target **y**.
+
+| `output_type` | `image_window` | X (lookback) | y (horizon) |
+| --- | --- | --- | --- |
+| `"ts"` | omit | `X_ts` | `y_ts` |
+| `"image"` | `"lookback"` | `X_image` | `y_ts` |
+| `"image"` | `"horizon"` | `X_ts` | `y_image` |
+| `"image"` | `"both"` | `X_image` | `y_image` |
+| `"both"` | `"lookback"` | `(X_ts, X_image)` | `y_ts` |
+| `"both"` | `"horizon"` | `X_ts` | `(y_ts, y_image)` |
+| `"both"` | `"both"` | `(X_ts, X_image)` | `(y_ts, y_image)` |
+
+For `output_type="image"`, pass an explicit positive `horizon` to request
+forecast pairs, including `horizon=1` for one step. Omit it for the original
+[image-only stream](#stream-images-from-a-csv). For `"ts"` and `"both"`,
+the horizon defaults to one row.
+
+```python
+from candle_maker import DataLoader
+
+loader = DataLoader(
+    "sample_data/BTCUSDT-1h.csv",
+    output_type="both", image_window="both",
+    window_size=96, horizon=24, time_column="open_time",
+    feature_columns=["open", "high", "low", "close", "volume"],
+    target_columns="close",
+    batch_size=256, height=128, width=128, reuse_buffer=True,
+)
+train, validation, test = loader.split()
+for (X_ts, X_image), (y_ts, y_image) in train:
+    print(X_ts.shape, X_image.shape)  # (B, 96, 5), (B, 128, 128, 3)
+    print(y_ts.shape, y_image.shape)  # (B, 24, 1), (B, 128, 128, 3)
+```
+
+In the first sample, rows 1–96 supply the numeric input and its chart.
+Rows 97–120 supply the closing prices and target chart. Each chart uses
+only its own OHLC values and timestamps for scaling and labels. Future
+prices cannot change the input image. The target image belongs only in
+**y**. A chart without axes does not encode the absolute price scale.
+
+- Images always use open, high, low, and close, even for a single numeric
+  target. Rust parses shared columns once. Numeric arrays are `float64`
+  and images are `uint8` RGB. With `reuse_buffer=True`, copy every array
+  you retain before advancing the iterator.
+- For any image-producing forecast, `loader.iter_ohlc()` and
+  `loader.iter_ohlc("horizon")` provide separate passes over the aligned
+  raw lookbacks and horizons. They yield arrays shaped `(B, rows, 4)`.
+- All seven formats require `window_size + horizon` rows per sample.
+  [Splitting](#train-validation-and-test-splits) keeps the entire sample
+  inside a single partition, including when both sides are images.
+
 ## Stream images from a CSV
 
-Image mode uses the `open`, `high`, `low`, and `close` columns from the
+Standalone image mode uses the `open`, `high`, `low`, and `close` columns from the
 [same example CSV](#stream-forecast-pairs). Extra columns are fine.
 The following loop uses 64 rows per image. To try it with just the three
 rows above, set `window_size=2`.
@@ -284,6 +343,32 @@ because they would cross a split boundary.
 | BTCUSDT-1h, 64 candles per image | 47,641 | 10,159 | 10,160 | 126 |
 
 ## CSV streaming performance
+
+### Seven supervised configurations
+
+On 68,149 hourly BTCUSDT rows, each pass produced **68,030 forecast pairs**
+with a 96-row lookback and a 24-row horizon. All numeric outputs used the
+four OHLC columns. Images were 128 × 128 RGB with axes off. The table shows
+median pairs per second at batch size 256 and stride 1. Speedup compares
+the two loaders with buffer reuse enabled.
+
+| `output_type` | `image_window` | Rust fresh | Rust reused | Python reused | Speedup |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `"ts"` | — | 1,460,997 | 1,758,376 | 381,414 | 4.61× |
+| `"image"` | `"lookback"` | 109,725 | 294,485 | 146,860 | 2.01× |
+| `"image"` | `"horizon"` | 115,988 | 359,677 | 201,105 | 1.79× |
+| `"image"` | `"both"` | 48,251 | 146,434 | 108,317 | 1.35× |
+| `"both"` | `"lookback"` | 91,767 | 272,939 | 149,559 | 1.82× |
+| `"both"` | `"horizon"` | 102,183 | 320,619 | 173,135 | 1.85× |
+| `"both"` | `"both"` | 54,963 | 150,132 | 109,381 | 1.37× |
+
+The Python reference streams CSV rows with Python and NumPy, then uses
+the same Rust renderer for each requested chart. Every numeric value and
+pixel matched before timing six alternating passes per loader. The rates
+include reading the CSV and generating both sides of each pair. A pair
+with two images counts once. See [method and raw results](docs/benchmarks/multimodal.md).
+
+### Earlier forecast and standalone image measurements
 
 The 64-row OHLC lookback and 12-row close horizon produced **68,074 pairs**
 from 68,149 hourly BTCUSDT rows. With buffer reuse, the median pass took
@@ -492,18 +577,21 @@ input conversion in both engines and use separate output directories.
 Use `--rayon-threads 1 --engines rust rust_reuse` for the single-worker control.
 `examples/benchmark_batch_sizes.py` sweeps batch sizes and supports `--reuse-output`.
 
-Save PNG previews with Pillow or benchmark complete CSV passes in either mode.
+Save PNG previews with Pillow or benchmark complete CSV passes.
 
 ```sh
 python examples/render_csv.py path/to/prices.csv --use-axis --time-column open_time
 python examples/benchmark_csv.py path/to/prices.csv --reuse-buffer --compare-python --repeats 6
 python examples/benchmark_csv.py path/to/prices.csv --output-type ts --horizon 12 --targets close --reuse-buffer --compare-python --repeats 6
+python examples/benchmark_multimodal.py path/to/prices.csv --reuse-buffer --repeats 6
 ```
 
 The preview uses non-overlapping windows by default. Pass `--stride 1` for
 the loader's sliding windows. The benchmark checks each batch against the
 Python reference, then alternates timed passes. Omit `--reuse-buffer` to
-measure independent output batches or `--compare-python` to time Rust alone.
+measure independent output batches. For `benchmark_csv.py`, omit
+`--compare-python` to time Rust alone. The multimodal benchmark always
+checks all seven configurations against the Python reference.
 
 Datasets in `sample_data/`, build products, and local toolchains are intentionally
 ignored. The in-memory example and synthetic benchmark need no dataset.

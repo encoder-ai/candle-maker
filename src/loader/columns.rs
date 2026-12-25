@@ -19,6 +19,7 @@ pub(super) struct Columns {
     numeric: Vec<usize>,
     pub names: Vec<String>,
     pub time: Option<usize>,
+    pub ohlc: Option<[usize; 4]>,
     pub forecast: Option<Forecast>,
 }
 
@@ -27,6 +28,7 @@ impl Columns {
         header: &Record<'_>,
         time_column: Option<&str>,
         forecast: Option<ForecastSpec>,
+        images: bool,
     ) -> Result<Self, String> {
         // Resolve once per iterator. Never infer numeric types by sampling
         // data rows: a malformed first value must not hide an entire series.
@@ -47,7 +49,11 @@ impl Columns {
         };
         let time = time_column.map(find).transpose()?;
         let has_ohlc = OHLC.iter().all(|&key| lookup.contains_key(key));
-        let (numeric, forecast) = if let Some((horizon, features, targets)) = forecast {
+        let images = images || forecast.is_none();
+        if images && !has_ohlc {
+            return Err("image mode requires open, high, low, close columns. Use output_type='ts' for other series".into());
+        }
+        let (mut numeric, forecast) = if let Some((horizon, features, targets)) = forecast {
             let features = match features {
                 Some(selected) => selected,
                 None if has_ohlc => OHLC.map(String::from).to_vec(),
@@ -92,9 +98,6 @@ impl Columns {
                 }
                 indices.push(index);
             }
-            if time.is_some_and(|t| packed.contains_key(&t)) {
-                return Err("time_column cannot also be a numeric feature or target".into());
-            }
             (
                 numeric,
                 Some(Forecast {
@@ -104,19 +107,30 @@ impl Columns {
                 }),
             )
         } else {
-            if !has_ohlc {
-                return Err("image mode requires open, high, low, close columns. Use output_type='ts' for other series".into());
-            }
-            (
-                vec![find("open")?, find("high")?, find("low")?, find("close")?],
-                None,
-            )
+            (Vec::new(), None)
         };
+        // Reuse selected numeric values and append only missing candle fields.
+        let mut ohlc = None;
+        if images {
+            let mut indices = [0; 4];
+            for (index, key) in indices.iter_mut().zip(OHLC) {
+                let col = find(key)?;
+                *index = numeric.iter().position(|&i| i == col).unwrap_or_else(|| {
+                    numeric.push(col);
+                    numeric.len() - 1
+                });
+            }
+            ohlc = Some(indices);
+        }
+        if time.is_some_and(|t| numeric.contains(&t)) {
+            return Err("time_column cannot also be a numeric feature or target".into());
+        }
         Ok(Self {
             count: header.len(),
             names: numeric.iter().map(|&i| names[i].to_owned()).collect(),
             numeric,
             time,
+            ohlc,
             forecast,
         })
     }
@@ -150,8 +164,8 @@ impl Columns {
                 ));
             }
         }
-        if self.forecast.is_none() {
-            let [open, high, low, close] = [values[0], values[1], values[2], values[3]];
+        if let Some(indices) = self.ohlc {
+            let [open, high, low, close] = indices.map(|i| values[i]);
             if !(low <= open && open <= high && low <= close && close <= high) {
                 return Err(
                     "invalid OHLC: expected finite prices and low <= open/close <= high".into(),
@@ -171,37 +185,45 @@ impl Forecast {
         width: usize,
         step: usize,
         lookback: usize,
-        x: &mut [f64],
-        y: &mut [f64],
+        x: Option<&mut [f64]>,
+        y: Option<&mut [f64]>,
     ) {
         let split = lookback * width;
         let contiguous_targets = self.targets.iter().copied().eq(0..width);
         let samples = rows
             .windows(split + self.horizon * width)
             .step_by(step * width);
-        let xs = x.chunks_exact_mut(lookback * self.features);
-        let ys = y.chunks_exact_mut(self.horizon * self.targets.len());
-        for ((window, x), y) in samples.zip(xs).zip(ys) {
-            let (past, future) = window.split_at(split);
-            if self.features == width {
-                x.copy_from_slice(past);
-            } else {
-                for (src, dst) in past
-                    .chunks_exact(width)
-                    .zip(x.chunks_exact_mut(self.features))
-                {
-                    dst.copy_from_slice(&src[..self.features]);
+        if let Some(x) = x {
+            for (window, x) in samples
+                .clone()
+                .zip(x.chunks_exact_mut(lookback * self.features))
+            {
+                let past = &window[..split];
+                if self.features == width {
+                    x.copy_from_slice(past);
+                } else {
+                    for (src, dst) in past
+                        .chunks_exact(width)
+                        .zip(x.chunks_exact_mut(self.features))
+                    {
+                        dst.copy_from_slice(&src[..self.features]);
+                    }
                 }
             }
-            if contiguous_targets {
-                y.copy_from_slice(future);
-            } else {
-                for (src, dst) in future
-                    .chunks_exact(width)
-                    .zip(y.chunks_exact_mut(self.targets.len()))
-                {
-                    for (value, &index) in dst.iter_mut().zip(&self.targets) {
-                        *value = src[index];
+        }
+        if let Some(y) = y {
+            for (window, y) in samples.zip(y.chunks_exact_mut(self.horizon * self.targets.len())) {
+                let future = &window[split..];
+                if contiguous_targets {
+                    y.copy_from_slice(future);
+                } else {
+                    for (src, dst) in future
+                        .chunks_exact(width)
+                        .zip(y.chunks_exact_mut(self.targets.len()))
+                    {
+                        for (value, &index) in dst.iter_mut().zip(&self.targets) {
+                            *value = src[index];
+                        }
                     }
                 }
             }
@@ -218,10 +240,10 @@ mod tests {
     fn generic_forecast_infers_file_order_without_a_clock() {
         let mut records = Records::new(&b"wind,rain,pressure\n"[..]).unwrap();
         let header = records.read().unwrap().unwrap();
-        let columns = Columns::new(&header, None, Some((4, None, None))).unwrap();
+        let columns = Columns::new(&header, None, Some((4, None, None)), false).unwrap();
         assert_eq!(columns.numeric, [0, 1, 2]);
         assert_eq!(columns.forecast.unwrap().targets, [0, 1, 2]);
-        assert!(Columns::new(&header, None, None).is_err());
+        assert!(Columns::new(&header, None, None, true).is_err());
     }
 
     #[test]
@@ -230,7 +252,7 @@ mod tests {
         let header = records.read().unwrap().unwrap();
         for time in [None, Some("Date")] {
             let spec = (1, None, Some(vec!["ot".into(), "HUFL".into()]));
-            let columns = Columns::new(&header, time, Some(spec)).unwrap();
+            let columns = Columns::new(&header, time, Some(spec), false).unwrap();
             assert_eq!(columns.numeric, [0, 2, 3]);
             assert_eq!(columns.names, ["HUFL", "HULL", "OT"]);
             assert_eq!(columns.forecast.unwrap().targets, [2, 0]);
@@ -242,7 +264,7 @@ mod tests {
         let mut records = Records::new(&b"sampled,temperature\n"[..]).unwrap();
         let header = records.read().unwrap().unwrap();
         let spec = (1, None, Some(vec!["sampled".into()]));
-        assert!(Columns::new(&header, Some("sampled"), Some(spec)).is_err());
+        assert!(Columns::new(&header, Some("sampled"), Some(spec), false).is_err());
     }
 
     #[test]
@@ -253,7 +275,8 @@ mod tests {
             Some(vec!["rain".into(), "temp".into()]),
             Some(vec!["pressure".into(), "RAIN".into()]),
         );
-        let columns = Columns::new(&records.read().unwrap().unwrap(), None, Some(spec)).unwrap();
+        let columns =
+            Columns::new(&records.read().unwrap().unwrap(), None, Some(spec), false).unwrap();
         assert_eq!(columns.width(), 3);
         let mut first = [0.; 3];
         columns
@@ -266,9 +289,35 @@ mod tests {
         columns
             .forecast
             .unwrap()
-            .write(&rows, 3, 1, 1, &mut x, &mut y);
+            .write(&rows, 3, 1, 1, Some(&mut x), Some(&mut y));
         assert_eq!(x, [2., 1., 5., 4.]);
         assert_eq!(y, [6., 5., 9., 8., 9., 8., 12., 11.]);
+    }
+
+    #[test]
+    fn chart_and_numeric_outputs_share_packed_columns() {
+        let mut records = Records::new(&b"close,volume,high,open,low\n2,10,3,1,0\n"[..]).unwrap();
+        let spec = (
+            1,
+            Some(vec!["volume".into(), "close".into()]),
+            Some(vec!["close".into()]),
+        );
+        let columns =
+            Columns::new(&records.read().unwrap().unwrap(), None, Some(spec), true).unwrap();
+        assert_eq!(columns.width(), 5);
+        let mut row = [0.; 5];
+        columns
+            .read(&records.read().unwrap().unwrap(), &mut row)
+            .unwrap();
+        assert_eq!(columns.ohlc.unwrap().map(|i| row[i]), [1., 3., 0., 2.]);
+        let rows = [row, [20., 4., 2., 4., 1.]].concat();
+        let forecast = columns.forecast.unwrap();
+        let mut x = [0.; 2];
+        let mut y = [0.; 1];
+        forecast.write(&rows, 5, 1, 1, Some(&mut x), None);
+        forecast.write(&rows, 5, 1, 1, None, Some(&mut y));
+        assert_eq!(x, [10., 2.]);
+        assert_eq!(y, [4.]);
     }
 
     #[test]
@@ -280,7 +329,7 @@ mod tests {
         };
         let mut x = [0.; 4];
         let mut y = [0.; 2];
-        forecast.write(&[1., 2., 3., 4., 5.], 1, 2, 2, &mut x, &mut y);
+        forecast.write(&[1., 2., 3., 4., 5.], 1, 2, 2, Some(&mut x), Some(&mut y));
         assert_eq!(x, [1., 2., 3., 4.]);
         assert_eq!(y, [3., 5.]);
     }

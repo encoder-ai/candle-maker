@@ -50,7 +50,7 @@ def main():
     parser.add_argument("csv", type=Path)
     parser.add_argument("--output-type", choices=["ts", "image"], default="image")
     parser.add_argument("--candles", "--window-size", type=int, default=64)
-    parser.add_argument("--horizon", type=int, default=1)
+    parser.add_argument("--horizon", type=int)
     parser.add_argument("--features", nargs="+", help="ordered numeric features (default: OHLC if present, otherwise non-time columns)")
     parser.add_argument("--targets", nargs="+", help="ordered numeric target columns")
     parser.add_argument("--stride", type=int, default=1)
@@ -69,6 +69,10 @@ def main():
     if args.repeats < 1:
         parser.error("--repeats must be positive")
     forecast = args.output_type == "ts"
+    if forecast and args.horizon is None:
+        args.horizon = 1
+    if not forecast and args.horizon is not None:
+        parser.error("use benchmark_multimodal.py to compare supervised image configurations")
     if args.ohlc_only and forecast:
         parser.error("--ohlc-only requires --output-type image")
     options = dict(
