@@ -16,8 +16,13 @@ use pyo3::{
 };
 use records::Records;
 use std::fs::File;
-use std::io::{self, BufReader};
+use std::io::{self, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+
+// Logical data row, byte offset, and physical lines consumed. Keep just one
+// checkpoint per block during split planning and only three after planning.
+type Checkpoint = (usize, u64, usize);
+const BLOCK_ROWS: usize = 4096;
 
 fn invalid(path: &Path, line: usize, message: impl std::fmt::Display) -> PyErr {
     PyValueError::new_err(format!("{}, line {line}: {message}", path.display()))
@@ -47,6 +52,7 @@ pub(super) struct CsvStream {
     data: Vec<f64>,
     dates: Vec<NaiveDateTime>,
     count: usize,
+    remaining: Option<usize>,
 }
 
 impl CsvStream {
@@ -72,12 +78,20 @@ impl CsvStream {
         if !self.dates.is_empty() {
             self.dates.drain(..consumed);
         }
-        while self.data.len() < self.limit * width {
+        while self.remaining != Some(0) && self.data.len() < self.limit * width {
             let row = match self.reader.read() {
                 Ok(Some(row)) => row,
-                Ok(None) => break,
+                Ok(None) => {
+                    if self.remaining.is_some() {
+                        return Err(PyValueError::new_err("CSV ended before the split boundary"));
+                    }
+                    break;
+                }
                 Err(error) => return Err(read_error(&self.path, self.reader.line, error)),
             };
+            if let Some(remaining) = &mut self.remaining {
+                *remaining -= 1;
+            }
             self.columns
                 .read(&row, &mut self.row_values)
                 .map_err(|message| invalid(&self.path, row.line, message))?;
@@ -181,11 +195,85 @@ impl CsvStream {
             data: Vec::new(),
             dates: Vec::new(),
             count: 0,
+            remaining: None,
         })
     }
 
     fn advance(&mut self, py: Python<'_>) -> PyResult<usize> {
         py.detach(|| self.fill())
+    }
+
+    /// Scan a dedicated stream once. Do not fit, aggregate, or even parse
+    /// numeric values from held-out partitions while planning the splits.
+    fn split_index(&mut self, py: Python<'_>) -> PyResult<(usize, Vec<Checkpoint>)> {
+        py.detach(|| {
+            let mut rows = 0;
+            let mut checkpoints = vec![(0, self.reader.offset, self.reader.line)];
+            let mut previous = None;
+            let mut awareness = None;
+            while self.remaining != Some(rows) {
+                let row = match self.reader.read() {
+                    Ok(Some(row)) => row,
+                    Ok(None) => break,
+                    Err(error) => return Err(read_error(&self.path, self.reader.line, error)),
+                };
+                self.columns
+                    .check_width(&row)
+                    .map_err(|e| invalid(&self.path, row.line, e))?;
+                if let Some(col) = self.columns.time {
+                    let value = times::parse(row.field(col), &mut awareness)
+                        .map_err(|e| invalid(&self.path, row.line, e))?;
+                    if previous.is_some_and(|last| value <= last) {
+                        return Err(invalid(
+                            &self.path,
+                            row.line,
+                            "splitting requires strictly increasing timestamps",
+                        ));
+                    }
+                    previous = Some(value);
+                }
+                rows += 1;
+                if rows % BLOCK_ROWS == 0 {
+                    checkpoints.push((rows, self.reader.offset, self.reader.line));
+                }
+            }
+            Ok((rows, checkpoints))
+        })
+    }
+
+    /// Position a freshly opened iterator without reading earlier partitions
+    /// into its rolling window. Count logical records, including stride gaps.
+    fn select_rows(
+        &mut self,
+        py: Python<'_>,
+        offset: u64,
+        line: usize,
+        skip: usize,
+        count: usize,
+    ) -> PyResult<()> {
+        if !self.data.is_empty() || self.count != 0 || skip >= BLOCK_ROWS {
+            return Err(PyValueError::new_err(
+                "expected a fresh stream and valid checkpoint",
+            ));
+        }
+        py.detach(|| {
+            if offset != self.reader.offset {
+                let mut file = File::open(&self.path)?;
+                file.seek(SeekFrom::Start(offset))?;
+                self.reader = Records::at(BufReader::with_capacity(64 * 1024, file), offset, line);
+            }
+            for _ in 0..skip {
+                match self.reader.read() {
+                    Ok(Some(_)) => (),
+                    Ok(None) => {
+                        return Err(PyValueError::new_err("CSV ended before the split boundary"))
+                    }
+                    Err(error) => return Err(read_error(&self.path, self.reader.line, error)),
+                }
+            }
+            self.remaining = Some(count);
+            Ok(())
+        })
     }
 
     fn forecast_columns(&self) -> PyResult<(Vec<String>, Vec<String>)> {
