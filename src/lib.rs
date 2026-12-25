@@ -8,7 +8,7 @@ use pyo3::prelude::*;
 
 /// Render complete OHLC trajectories. Python's public wrapper handles coercion.
 #[pyfunction]
-#[pyo3(signature = (ohlc, height, width, use_axis=false, time_labels=None))]
+#[pyo3(signature = (ohlc, height, width, use_axis=false, time_labels=None, chart=None))]
 fn render<'py>(
     py: Python<'py>,
     ohlc: PyReadonlyArray3<'py, f64>,
@@ -16,10 +16,12 @@ fn render<'py>(
     width: usize,
     use_axis: bool,
     time_labels: Option<axis::TimeLabels>,
+    chart: Option<renderer::ChartSpec>,
 ) -> PyResult<Bound<'py, PyArray4<u8>>> {
     let view = ohlc.as_array();
     let (batch, candles, columns) = view.dim();
-    if columns != 4 {
+    let style = renderer::Style::new(chart, columns)?;
+    if columns != style.channels() {
         return Err(PyValueError::new_err("ohlc must have shape (B, N, 4)"));
     }
     // Own the snapshot before releasing the GIL: callers may mutate their array
@@ -39,6 +41,7 @@ fn render<'py>(
                 renderer::RenderOptions {
                     use_axis,
                     time_labels: time_labels.as_deref(),
+                    style: Some(&style),
                     ..Default::default()
                 },
             )
@@ -60,17 +63,19 @@ fn to_python_error(error: renderer::RenderError) -> PyErr {
 /// Fill a caller-owned RGB buffer. Keep the GIL while borrowing Python-visible
 /// mutable memory; Rayon workers operate exclusively on disjoint Rust slices.
 #[pyfunction]
-#[pyo3(signature = (ohlc, out, use_axis=false, time_labels=None))]
+#[pyo3(signature = (ohlc, out, use_axis=false, time_labels=None, chart=None))]
 fn render_into(
     ohlc: PyReadonlyArray3<'_, f64>,
     mut out: PyReadwriteArray4<'_, u8>,
     use_axis: bool,
     time_labels: Option<axis::TimeLabels>,
+    chart: Option<renderer::ChartSpec>,
 ) -> PyResult<()> {
     let view = ohlc.as_array();
     let (batch, candles, columns) = view.dim();
     let (out_batch, height, width, channels) = out.as_array().dim();
-    if columns != 4 || out_batch != batch || channels != 3 {
+    let style = renderer::Style::new(chart, columns)?;
+    if columns != style.channels() || out_batch != batch || channels != 3 {
         return Err(PyValueError::new_err(
             "expected OHLC (B, N, 4) and output (B, H, W, 3)",
         ));
@@ -94,6 +99,7 @@ fn render_into(
         renderer::RenderOptions {
             use_axis,
             time_labels: time_labels.as_deref(),
+            style: Some(&style),
             ..Default::default()
         },
     )

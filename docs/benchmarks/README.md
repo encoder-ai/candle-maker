@@ -1,6 +1,8 @@
 # Recorded mplfinance comparison
 
-For end-to-end file loading, see [all seven supervised formats](multimodal.md),
+For end-to-end file loading, see [six plot types with three palettes and optional axes](../../README.md#plot-type-benchmarks),
+[raw color timings](colors.json),
+[all seven supervised formats](multimodal.md),
 [ETTm1 forecasts](ettm1.md),
 the [forecast and image benchmarks](forecast.md)
 and the earlier [CSV image streaming benchmarks](streaming.md).

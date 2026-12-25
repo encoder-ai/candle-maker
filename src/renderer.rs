@@ -3,8 +3,11 @@ use rayon::prelude::*;
 use std::alloc::{alloc_zeroed, Layout};
 use std::cell::RefCell;
 
-const GREEN: [u8; 3] = [0, 255, 0];
-const RED: [u8; 3] = [255, 0, 0];
+mod charts;
+use charts::Kind;
+pub use charts::{ChartSpec, Style};
+
+static DEFAULT_STYLE: Style = Style::CANDLE;
 
 #[derive(Clone, Copy)]
 struct CandleX {
@@ -49,6 +52,7 @@ pub enum RenderError {
 
 #[derive(Clone, Copy, Default)]
 pub struct RenderOptions<'a> {
+    pub style: Option<&'a Style>,
     pub use_axis: bool,
     pub time_labels: Option<&'a [Option<TimeTicks>]>,
     /// CSV batches can share rows. Dense NumPy batches use the full sample length.
@@ -56,6 +60,7 @@ pub struct RenderOptions<'a> {
 }
 
 struct RenderLayout<'a> {
+    style: &'a Style,
     plot: Plot,
     width: usize,
     stride: usize,
@@ -71,8 +76,10 @@ pub fn render(
     options: RenderOptions<'_>,
 ) -> Result<Vec<u8>, RenderError> {
     let stride = options.window_stride.unwrap_or(candles);
-    let (sample_len, image_len, total_len) = validate(data, batch, candles, stride, height, width)?;
-    let plot = Plot::new(height, width, options.use_axis)
+    let style = options.style.unwrap_or(&DEFAULT_STYLE);
+    let (sample_len, image_len, total_len) =
+        validate(data, batch, candles, stride, height, width, style)?;
+    let plot = Plot::new(height, width, options.use_axis, style.colors.axis)
         .map_err(|message| RenderError::Invalid(message.into()))?;
     axis::validate_time_labels(options.time_labels, batch, candles, options.use_axis)
         .map_err(|message| RenderError::Invalid(message.into()))?;
@@ -83,6 +90,7 @@ pub fn render(
         sample_len,
         image_len,
         RenderLayout {
+            style,
             plot,
             width,
             stride,
@@ -104,8 +112,10 @@ pub fn render_into(
 ) -> Result<(), RenderError> {
     // Validate everything before modifying caller-owned output.
     let stride = options.window_stride.unwrap_or(candles);
-    let (sample_len, image_len, total_len) = validate(data, batch, candles, stride, height, width)?;
-    let plot = Plot::new(height, width, options.use_axis)
+    let style = options.style.unwrap_or(&DEFAULT_STYLE);
+    let (sample_len, image_len, total_len) =
+        validate(data, batch, candles, stride, height, width, style)?;
+    let plot = Plot::new(height, width, options.use_axis, style.colors.axis)
         .map_err(|message| RenderError::Invalid(message.into()))?;
     axis::validate_time_labels(options.time_labels, batch, candles, options.use_axis)
         .map_err(|message| RenderError::Invalid(message.into()))?;
@@ -120,6 +130,7 @@ pub fn render_into(
         sample_len,
         image_len,
         RenderLayout {
+            style,
             plot,
             width,
             stride,
@@ -137,14 +148,16 @@ fn validate(
     stride: usize,
     height: usize,
     width: usize,
+    style: &Style,
 ) -> Result<(usize, usize, usize), RenderError> {
     if candles == 0 || height == 0 || width == 0 {
         return Err(RenderError::Invalid(
             "candles, height and width must be positive".into(),
         ));
     }
+    let channels = style.channels();
     let sample_len = candles
-        .checked_mul(4)
+        .checked_mul(channels)
         .ok_or_else(|| RenderError::Invalid("input shape is too large".into()))?;
     let expected = if batch == 0 {
         Some(0)
@@ -152,7 +165,7 @@ fn validate(
         (batch - 1)
             .checked_mul(stride)
             .and_then(|offset| offset.checked_add(candles))
-            .and_then(|rows| rows.checked_mul(4))
+            .and_then(|rows| rows.checked_mul(channels))
     };
     // A projected forecast window may be shorter than the step between samples.
     if stride == 0 || expected != Some(data.len()) {
@@ -160,17 +173,36 @@ fn validate(
             "input shape does not match data".into(),
         ));
     }
-    for (i, candle) in data.chunks_exact(4).enumerate() {
-        let [open, high, low, close] = [candle[0], candle[1], candle[2], candle[3]];
-        if !candle.iter().all(|value| value.is_finite())
-            || low > high
-            || low > open.min(close)
-            || high < open.max(close)
-        {
-            return Err(RenderError::Invalid(format!(
-                "invalid OHLC at sample {}, candle {}: values must be finite and low <= open/close <= high",
-                i / candles, i % candles
-            )));
+    if matches!(style.kind, Kind::Line(_)) {
+        if !data.iter().all(|v| v.is_finite()) {
+            return Err(RenderError::Invalid("line values must be finite".into()));
+        }
+    } else {
+        for (i, candle) in data.chunks_exact(4).enumerate() {
+            let [open, high, low, close] = [candle[0], candle[1], candle[2], candle[3]];
+            if !candle.iter().all(|value| value.is_finite())
+                || low > high
+                || low > open.min(close)
+                || high < open.max(close)
+            {
+                return Err(RenderError::Invalid(format!(
+                    "invalid OHLC at sample {}, candle {}: values must be finite and low <= open/close <= high",
+                    i / candles, i % candles
+                )));
+            }
+        }
+    }
+    if let Some(size) = style.size {
+        // Check before touching caller-owned output. Do not expand an unbounded
+        // number of price levels for a tiny user-specified brick or box.
+        for sample in data.windows(sample_len).step_by(stride * channels) {
+            let first = sample[3];
+            if sample
+                .chunks_exact(4)
+                .any(|c| ((c[3] - first) / size).abs() > 4096.0)
+            {
+                return Err(RenderError::Invalid("brick_size or box_size too small for price range (4096 levels from first close)".into()));
+            }
         }
     }
     // Check even empty-batch dimensions, since NumPy strides must fit isize.
@@ -218,6 +250,24 @@ fn zeroed_buffer(len: usize) -> Result<Vec<u8>, RenderError> {
     }
 }
 
+/// Fill whole RGB triples, including the interior of a hollow candle.
+fn fill_pixels(bytes: &mut [u8], color: [u8; 3]) {
+    if color[0] == color[1] && color[0] == color[2] {
+        bytes.fill(color[0]);
+    } else {
+        // Start with a short pattern, then double it with bulk copies.
+        let mut filled = bytes.len().min(48);
+        for pixel in bytes[..filled].chunks_exact_mut(3) {
+            pixel.copy_from_slice(&color);
+        }
+        while filled < bytes.len() {
+            let count = filled.min(bytes.len() - filled);
+            bytes.copy_within(..count, filled);
+            filled += count;
+        }
+    }
+}
+
 fn draw_batch(
     output: &mut [u8],
     data: &[f64],
@@ -227,18 +277,19 @@ fn draw_batch(
     clear: bool,
 ) {
     let RenderLayout {
+        style,
         plot,
         width,
         stride,
         time_labels,
     } = layout;
-    let candles = sample_len / 4;
+    let candles = sample_len / style.channels();
     let mut process = |positions: Option<&[CandleX]>| {
         let draw = |(index, image): (usize, &mut [u8])| {
-            let start = index * stride * 4;
+            let start = index * stride * style.channels();
             let sample = &data[start..start + sample_len];
-            if clear {
-                image.fill(0);
+            if clear || style.colors.background != [0; 3] {
+                fill_pixels(image, style.colors.background);
             }
             let ticks = time_labels.and_then(|labels| labels[index].as_ref());
             let sample_plot = if ticks.is_some() {
@@ -246,7 +297,19 @@ fn draw_batch(
             } else {
                 plot
             };
-            draw_chart(image, sample, sample_plot, width, positions, ticks);
+            match style.kind {
+                Kind::Line(n) => {
+                    charts::lines(image, sample, sample_plot, width, n, ticks, &style.colors)
+                }
+                Kind::Renko | Kind::Pnf => {
+                    charts::movement(image, sample, sample_plot, width, style)
+                }
+                _ => draw_chart(image, sample, sample_plot, width, positions, ticks, style),
+            }
+            if plot.x != 0 {
+                let (x, y) = style.axis_names(ticks.is_some());
+                axis::names(image, width, sample_plot, x, y);
+            }
         };
         let batch = output.len() / image_len;
         if batch == 1 || (batch <= 8 && image_len <= 64 * 1024) {
@@ -259,7 +322,7 @@ fn draw_batch(
                 .for_each(draw);
         }
     };
-    if candles <= 4096 {
+    if candles <= 4096 && matches!(style.kind, Kind::Candle | Kind::Ohlc | Kind::Hollow) {
         POSITIONS.with(|cache| {
             let mut cache = cache.borrow_mut();
             if cache
@@ -288,7 +351,9 @@ fn draw_chart(
     width: usize,
     positions: Option<&[CandleX]>,
     time_ticks: Option<&TimeTicks>,
+    style: &Style,
 ) {
+    let kind = style.kind;
     let low = sample
         .chunks_exact(4)
         .map(|c| c[2])
@@ -313,7 +378,16 @@ fn draw_chart(
     };
     for (i, candle) in sample.chunks_exact(4).enumerate() {
         let [open, high, low, close] = [candle[0], candle[1], candle[2], candle[3]];
-        let color = if close >= open { GREEN } else { RED };
+        let reference = if kind == Kind::Hollow && i > 0 {
+            sample[i * 4 - 1]
+        } else {
+            open
+        };
+        let color = if close >= reference {
+            style.colors.up
+        } else {
+            style.colors.down
+        };
         let CandleX {
             center,
             left,
@@ -325,9 +399,25 @@ fn draw_chart(
         }
         let open_y = to_y(open);
         let close_y = to_y(close);
+        if kind == Kind::Ohlc {
+            for (y, first, last) in [(open_y, left, center), (close_y, center, right)] {
+                for x in first..=last {
+                    let offset = (y * width + plot.x + x) * 3;
+                    image[offset..offset + 3].copy_from_slice(&color);
+                }
+            }
+            continue;
+        }
+        let hollow = kind == Kind::Hollow && close > open;
         for y in open_y.min(close_y)..=open_y.max(close_y) {
             let start = (y * width + plot.x + left) * 3;
             let end = (y * width + plot.x + right + 1) * 3;
+            if hollow && y != open_y && y != close_y && right > left + 1 {
+                fill_pixels(&mut image[start..end], style.colors.background);
+                image[start..start + 3].copy_from_slice(&color);
+                image[end - 3..end].copy_from_slice(&color);
+                continue;
+            }
             for pixel in image[start..end].chunks_exact_mut(3) {
                 pixel.copy_from_slice(&color);
             }
@@ -341,6 +431,17 @@ fn draw_chart(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_fill_preserves_rgb_order_across_copy_boundaries() {
+        for n in [0, 1, 15, 16, 17, 33, 257, 16384] {
+            for color in [[255; 3], [0; 3], [9, 41, 136]] {
+                let mut bytes = vec![123; n * 3];
+                fill_pixels(&mut bytes, color);
+                assert_eq!(bytes, color.repeat(n));
+            }
+        }
+    }
 
     #[test]
     fn overlapping_samples_match_dense_batches() {

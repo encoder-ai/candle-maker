@@ -51,7 +51,8 @@ pub(super) struct CsvStream {
     row_values: Vec<f64>,
     data: Vec<f64>,
     // Only needed when numeric selections differ from canonical OHLC.
-    chart_columns: Option<[usize; 4]>,
+    chart_columns: Vec<usize>,
+    style: renderer::Style,
     prices: Vec<f64>,
     dates: Vec<NaiveDateTime>,
     count: usize,
@@ -62,7 +63,7 @@ impl CsvStream {
     // Return only the rows covered by this side of the forecast. Each chart
     // has its own bounds and price scale, even when the windows overlap.
     fn image_data(&self, future: bool) -> PyResult<(&[f64], usize, usize)> {
-        if self.columns.ohlc.is_none() {
+        if self.columns.ohlc.is_none() && self.columns.lines.is_empty() {
             return Err(PyValueError::new_err("expected an image stream"));
         }
         let horizon = self.columns.forecast.as_ref().map_or(0, |f| f.horizon);
@@ -75,7 +76,7 @@ impl CsvStream {
         } else {
             (0, lookback)
         };
-        let prices = if self.chart_columns.is_some() {
+        let prices = if !self.chart_columns.is_empty() {
             &self.prices
         } else {
             &self.data
@@ -84,7 +85,8 @@ impl CsvStream {
             return Ok((&[], 0, candles));
         }
         let end = start + (self.count - 1) * self.step() + candles;
-        Ok((&prices[start * 4..end * 4], start, candles))
+        let channels = self.style.channels();
+        Ok((&prices[start * channels..end * channels], start, candles))
     }
 
     fn step(&self) -> usize {
@@ -99,8 +101,8 @@ impl CsvStream {
         self.count = 0;
         let width = self.columns.width();
         self.data.drain(..consumed * width);
-        if self.chart_columns.is_some() {
-            self.prices.drain(..consumed * 4);
+        if !self.chart_columns.is_empty() {
+            self.prices.drain(..consumed * self.chart_columns.len());
         }
         if !self.dates.is_empty() {
             self.dates.drain(..consumed);
@@ -134,10 +136,14 @@ impl CsvStream {
             self.position = (self.position + 1) % self.stride;
             if keep {
                 self.data.extend_from_slice(&self.row_values);
-                if let Some(indices) = self.chart_columns {
-                    self.prices.extend(indices.map(|i| self.row_values[i]));
+                if !self.chart_columns.is_empty() {
+                    self.prices
+                        .extend(self.chart_columns.iter().map(|&i| self.row_values[i]));
                 }
-                if let Some(value) = timestamp.filter(|_| self.columns.ohlc.is_some()) {
+                if let Some(value) = timestamp.filter(|_| {
+                    self.style.time_based()
+                        && (self.columns.ohlc.is_some() || !self.columns.lines.is_empty())
+                }) {
                     self.dates.push(value);
                 }
             }
@@ -149,8 +155,8 @@ impl CsvStream {
         self.count = (rows - self.size) / step + 1;
         let used = self.size + (self.count - 1) * step;
         self.data.truncate(used * width);
-        if self.chart_columns.is_some() {
-            self.prices.truncate(used * 4);
+        if !self.chart_columns.is_empty() {
+            self.prices.truncate(used * self.chart_columns.len());
         }
         self.dates.truncate(used);
         Ok(self.count)
@@ -163,7 +169,7 @@ impl CsvStream {
         start: usize,
         candles: usize,
     ) -> Option<TimeLabels> {
-        (use_axis && self.columns.time.is_some()).then(|| {
+        (use_axis && self.columns.time.is_some() && self.style.time_based()).then(|| {
             self.dates[start..]
                 .windows(candles)
                 .step_by(self.step())
@@ -174,7 +180,7 @@ impl CsvStream {
     }
 
     fn options<'a>(
-        &self,
+        &'a self,
         use_axis: bool,
         labels: &'a Option<TimeLabels>,
     ) -> renderer::RenderOptions<'a> {
@@ -182,6 +188,7 @@ impl CsvStream {
             use_axis,
             time_labels: labels.as_deref(),
             window_stride: Some(self.step()),
+            style: Some(&self.style),
         }
     }
 }
@@ -190,7 +197,7 @@ impl CsvStream {
 impl CsvStream {
     #[new]
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (path, window_size, batch_size, stride, drop_last, time_column=None, forecast=None, images=false))]
+    #[pyo3(signature = (path, window_size, batch_size, stride, drop_last, time_column=None, forecast=None, images=false, chart=None, line_columns=None))]
     fn new(
         path: PathBuf,
         window_size: usize,
@@ -200,6 +207,8 @@ impl CsvStream {
         time_column: Option<String>,
         forecast: Option<ForecastSpec>,
         images: bool,
+        chart: Option<renderer::ChartSpec>,
+        line_columns: Option<Vec<String>>,
     ) -> PyResult<Self> {
         if window_size == 0 || batch_size == 0 || stride == 0 {
             return Err(PyValueError::new_err(
@@ -214,22 +223,34 @@ impl CsvStream {
             .and_then(|n| n.checked_add(size))
             .ok_or_else(|| PyValueError::new_err("CSV window dimensions are too large"))?;
         let mut reader = Records::new(BufReader::with_capacity(64 * 1024, File::open(&path)?))?;
+        let lines = chart
+            .as_ref()
+            .is_some_and(|spec| spec.0 == "line")
+            .then(|| line_columns.unwrap_or_default());
         let columns = match reader.read() {
-            Ok(Some(header)) => Columns::new(&header, time_column.as_deref(), forecast, images)
-                .map_err(|message| invalid(&path, header.line, message))?,
+            Ok(Some(header)) => {
+                Columns::new(&header, time_column.as_deref(), forecast, images, lines)
+                    .map_err(|message| invalid(&path, header.line, message))?
+            }
             Ok(None) => return Err(invalid(&path, reader.line, "missing CSV header")),
             Err(error) => return Err(read_error(&path, reader.line, error)),
         };
         if limit > isize::MAX as usize / size_of::<f64>() / columns.width() {
             return Err(PyValueError::new_err("CSV window dimensions are too large"));
         }
+        let style = renderer::Style::new(chart, columns.lines.len())?;
+        let mut chart_columns = columns
+            .ohlc
+            .map_or_else(|| columns.lines.clone(), |order| order.to_vec());
+        if chart_columns.iter().copied().eq(0..columns.width()) {
+            chart_columns.clear();
+        }
         Ok(Self {
             path,
             reader,
             row_values: vec![0.0; columns.width()],
-            chart_columns: columns
-                .ohlc
-                .filter(|&order| columns.width() != 4 || order != [0, 1, 2, 3]),
+            chart_columns,
+            style,
             prices: Vec::new(),
             columns,
             size,
@@ -337,6 +358,9 @@ impl CsvStream {
 
     #[pyo3(signature = (future=false))]
     fn ohlc<'py>(&self, py: Python<'py>, future: bool) -> PyResult<Bound<'py, PyArray3<f64>>> {
+        if self.columns.ohlc.is_none() {
+            return Err(PyValueError::new_err("expected an OHLC image stream"));
+        }
         let (prices, _, candles) = self.image_data(future)?;
         let mut flat = Vec::new();
         let len = self

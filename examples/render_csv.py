@@ -1,4 +1,4 @@
-"""Render consecutive windows from a CSV with open, high, low, close columns."""
+"""Render consecutive CSV windows as PNG charts."""
 
 import argparse
 from pathlib import Path
@@ -19,6 +19,15 @@ def main():
     parser.add_argument("--height", type=int, default=256)
     parser.add_argument("--width", type=int, default=512)
     parser.add_argument("--use-axis", action="store_true")
+    parser.add_argument("--plot-type", choices=["candle", "line", "ohlc", "hollow", "renko", "pnf"],
+                        default="candle")
+    parser.add_argument("--axis-names", nargs=2, metavar=("X", "Y"))
+    for role in ("background", "up", "down", "line", "axis"):
+        parser.add_argument(f"--{role}-color", help="color name, #RGB or #RRGGBB")
+    parser.add_argument("--line-columns", nargs="+")
+    parser.add_argument("--brick-size", type=float)
+    parser.add_argument("--box-size", type=float)
+    parser.add_argument("--reversal", type=int, default=3)
     parser.add_argument("--time-column", help="ISO timestamp header for date/time axes")
     parser.add_argument("--output", type=Path, default=ROOT / "output")
     args = parser.parse_args()
@@ -27,7 +36,11 @@ def main():
         loader = DataLoader(
             args.csv, window_size=args.candles, batch_size=args.batch_size, stride=stride,
             height=args.height, width=args.width, use_axis=args.use_axis, time_column=args.time_column,
-            drop_last=True,
+            drop_last=True, plot_type=args.plot_type, line_columns=args.line_columns,
+            brick_size=args.brick_size, box_size=args.box_size, reversal=args.reversal,
+            axis_names=tuple(args.axis_names) if args.axis_names else None,
+            background_color=args.background_color, up_color=args.up_color, down_color=args.down_color,
+            line_color=args.line_color, axis_color=args.axis_color,
         )
         images = next(iter(loader), None)
     except (OSError, ValueError) as error:
