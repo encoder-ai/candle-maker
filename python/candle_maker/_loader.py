@@ -35,7 +35,9 @@ class DataLoader:
     output_type="image" (default) yields (B, H, W, 3) uint8 OHLC images.
     output_type="ts" yields float64 (X, y) pairs of shape (B, window_size, features)
     and (B, horizon, targets). Targets immediately follow each lookback.
-    Features default to OHLC and targets default to the selected features.
+    Forecasts use OHLC when all four columns exist. Otherwise they use the
+    non-time columns in CSV order. Targets default to the selected features.
+    Call resolve_columns() to inspect the two selections before iteration.
 
     Each iteration opens the file from the beginning. Window starts are
     separated by stride rows. Only complete windows are emitted. Set
@@ -93,21 +95,31 @@ class DataLoader:
             if not self.time_column.strip():
                 raise ValueError("time_column must be nonempty")
         if mode == "ts":
-            features = _OHLC if self.feature_columns is None else _names(self.feature_columns, "feature_columns")
+            features = None if self.feature_columns is None else _names(self.feature_columns, "feature_columns")
             targets = features if self.target_columns is None else _names(self.target_columns, "target_columns")
-            if self.time_column and self.time_column.strip().lower() in {s.lower() for s in features + targets}:
+            # Keep the existing OHLC/time conflict check before opening a file.
+            # Rust resolves omitted columns when it reads the header.
+            selected = (features or _OHLC) + (targets or ())
+            if self.time_column and self.time_column.strip().lower() in {s.lower() for s in selected}:
                 raise ValueError("time_column cannot also be a numeric feature or target")
             object.__setattr__(self, "feature_columns", features)
             object.__setattr__(self, "target_columns", targets)
 
     def _stream(self) -> _native.CsvStream:
         forecast = None
-        if self.feature_columns is not None and self.target_columns is not None:
+        if self.output_type == "ts":
             forecast = (self.horizon, self.feature_columns, self.target_columns)
         return _native.CsvStream(
             self.path, self.window_size, self.batch_size, self.stride,
             self.drop_last, self.time_column, forecast,
         )
+
+    def resolve_columns(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """Read the header and return (feature names, target names) in array order."""
+        if self.output_type != "ts":
+            raise ValueError("resolve_columns() requires output_type='ts'")
+        features, targets = self._stream().forecast_columns()
+        return tuple(features), tuple(targets)
 
     def iter_ohlc(self) -> Iterator[NDArray[np.float64]]:
         """Read independent, contiguous (B, window_size, 4) float64 batches."""
@@ -118,13 +130,13 @@ class DataLoader:
             yield stream.ohlc()
 
     def _pairs(self, stream: _native.CsvStream) -> Iterator[_SeriesBatch]:
-        assert self.feature_columns is not None and self.target_columns is not None
+        features, targets = stream.forecast_columns()
         buffers = None
         while count := stream.advance():
             if buffers is None or not self.reuse_buffer:
                 buffers = (
-                    np.empty((count, self.window_size, len(self.feature_columns)), dtype=np.float64),
-                    np.empty((count, self.horizon, len(self.target_columns)), dtype=np.float64),
+                    np.empty((count, self.window_size, len(features)), dtype=np.float64),
+                    np.empty((count, self.horizon, len(targets)), dtype=np.float64),
                 )
             x, y = buffers
             batch = x[:count], y[:count]

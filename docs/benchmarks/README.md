@@ -1,6 +1,7 @@
 # Recorded mplfinance comparison
 
-For end-to-end file loading, see the [forecast and image benchmarks](forecast.md)
+For end-to-end file loading, see [ETTm1 forecasts](ettm1.md),
+the [forecast and image benchmarks](forecast.md)
 and the earlier [CSV image streaming benchmarks](streaming.md).
 
 The measurements were recorded on Windows 11

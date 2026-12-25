@@ -1,0 +1,61 @@
+{
+  "csv": "ETTm1.csv",
+  "options": {
+    "output_type": "ts",
+    "horizon": 336,
+    "feature_columns": null,
+    "target_columns": [
+      "OT"
+    ],
+    "window_size": 96,
+    "batch_size": 256,
+    "stride": 1,
+    "height": 128,
+    "width": 128,
+    "use_axis": false,
+    "time_column": null,
+    "reuse_buffer": true
+  },
+  "ohlc_only": false,
+  "python": "3.12.3",
+  "numpy": "2.4.6",
+  "platform": "Windows-11-10.0.26200-SP0",
+  "count": 69249,
+  "verified": true,
+  "seconds": {
+    "rust": [
+      0.06662299999993593,
+      0.061016200000040044,
+      0.06176159999995434,
+      0.06419639999990068,
+      0.06398430000012922,
+      0.06269610000003922
+    ],
+    "python": [
+      0.28868760000000293,
+      0.3592473000001064,
+      0.2744680000000699,
+      0.2918841999999131,
+      0.2904229000000669,
+      0.2903678999998647
+    ]
+  },
+  "samples_per_second": {
+    "rust": 1093286.7278585783,
+    "python": 238464.5211322499
+  },
+  "resolved_columns": {
+    "features": [
+      "HUFL",
+      "HULL",
+      "MUFL",
+      "MULL",
+      "LUFL",
+      "LULL",
+      "OT"
+    ],
+    "targets": [
+      "OT"
+    ]
+  }
+}
