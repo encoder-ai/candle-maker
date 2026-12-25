@@ -51,11 +51,14 @@ pub enum RenderError {
 pub struct RenderOptions<'a> {
     pub use_axis: bool,
     pub time_labels: Option<&'a [Option<TimeTicks>]>,
+    /// CSV batches can share rows. Dense NumPy batches use the full sample length.
+    pub window_stride: Option<usize>,
 }
 
 struct RenderLayout<'a> {
     plot: Plot,
     width: usize,
+    stride: usize,
     time_labels: Option<&'a [Option<TimeTicks>]>,
 }
 
@@ -67,7 +70,8 @@ pub fn render(
     width: usize,
     options: RenderOptions<'_>,
 ) -> Result<Vec<u8>, RenderError> {
-    let (sample_len, image_len, total_len) = validate(data, batch, candles, height, width)?;
+    let stride = options.window_stride.unwrap_or(candles);
+    let (sample_len, image_len, total_len) = validate(data, batch, candles, stride, height, width)?;
     let plot = Plot::new(height, width, options.use_axis)
         .map_err(|message| RenderError::Invalid(message.into()))?;
     axis::validate_time_labels(options.time_labels, batch, candles, options.use_axis)
@@ -81,6 +85,7 @@ pub fn render(
         RenderLayout {
             plot,
             width,
+            stride,
             time_labels: options.time_labels,
         },
         false,
@@ -98,7 +103,8 @@ pub fn render_into(
     options: RenderOptions<'_>,
 ) -> Result<(), RenderError> {
     // Validate everything before modifying caller-owned output.
-    let (sample_len, image_len, total_len) = validate(data, batch, candles, height, width)?;
+    let stride = options.window_stride.unwrap_or(candles);
+    let (sample_len, image_len, total_len) = validate(data, batch, candles, stride, height, width)?;
     let plot = Plot::new(height, width, options.use_axis)
         .map_err(|message| RenderError::Invalid(message.into()))?;
     axis::validate_time_labels(options.time_labels, batch, candles, options.use_axis)
@@ -116,6 +122,7 @@ pub fn render_into(
         RenderLayout {
             plot,
             width,
+            stride,
             time_labels: options.time_labels,
         },
         true,
@@ -127,6 +134,7 @@ fn validate(
     data: &[f64],
     batch: usize,
     candles: usize,
+    stride: usize,
     height: usize,
     width: usize,
 ) -> Result<(usize, usize, usize), RenderError> {
@@ -138,7 +146,15 @@ fn validate(
     let sample_len = candles
         .checked_mul(4)
         .ok_or_else(|| RenderError::Invalid("input shape is too large".into()))?;
-    if batch.checked_mul(sample_len) != Some(data.len()) {
+    let expected = if batch == 0 {
+        Some(0)
+    } else {
+        (batch - 1)
+            .checked_mul(stride)
+            .and_then(|offset| offset.checked_add(candles))
+            .and_then(|rows| rows.checked_mul(4))
+    };
+    if stride == 0 || stride > candles || expected != Some(data.len()) {
         return Err(RenderError::Invalid(
             "input shape does not match data".into(),
         ));
@@ -212,11 +228,14 @@ fn draw_batch(
     let RenderLayout {
         plot,
         width,
+        stride,
         time_labels,
     } = layout;
     let candles = sample_len / 4;
     let mut process = |positions: Option<&[CandleX]>| {
-        let draw = |(index, (image, sample)): (usize, (&mut [u8], &[f64]))| {
+        let draw = |(index, image): (usize, &mut [u8])| {
+            let start = index * stride * 4;
+            let sample = &data[start..start + sample_len];
             if clear {
                 image.fill(0);
             }
@@ -230,15 +249,10 @@ fn draw_batch(
         };
         let batch = output.len() / image_len;
         if batch == 1 || (batch <= 8 && image_len <= 64 * 1024) {
-            output
-                .chunks_mut(image_len)
-                .zip(data.chunks(sample_len))
-                .enumerate()
-                .for_each(draw);
+            output.chunks_mut(image_len).enumerate().for_each(draw);
         } else {
             output
                 .par_chunks_mut(image_len)
-                .zip(data.par_chunks(sample_len))
                 .enumerate()
                 .with_min_len(4)
                 .for_each(draw);
@@ -326,6 +340,20 @@ fn draw_chart(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlapping_samples_match_dense_batches() {
+        let rows = [1., 3., 0., 2., 2., 3., 1., 1., 1., 5., 0., 4.];
+        let dense = [&rows[..8], &rows[4..]].concat();
+        let reference = render(&dense, 2, 2, 32, 32, RenderOptions::default()).unwrap();
+        let opts = RenderOptions {
+            window_stride: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(render(&rows, 2, 2, 32, 32, opts).unwrap(), reference);
+        assert!(render(&rows[..8], 2, 2, 32, 32, opts).is_err());
+        assert!(render(&rows, usize::MAX, 2, 32, 32, opts).is_err());
+    }
 
     #[test]
     fn overflow_is_rejected_before_allocating() {

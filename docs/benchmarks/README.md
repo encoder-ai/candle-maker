@@ -1,5 +1,8 @@
 # Recorded mplfinance comparison
 
+For end-to-end file loading and rendering, see the separate
+[CSV streaming benchmarks](streaming.md).
+
 The measurements were recorded on Windows 11
 with an Intel Core i7-1165G7 (4 cores / 8 logical CPUs) and Python 3.12.3.
 They compare a specialized candle rasterizer with mplfinance's public plotting

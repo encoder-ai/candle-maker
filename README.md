@@ -1,12 +1,14 @@
 # Candle Maker
 
-Fast candlestick images for Python, rendered by a Rust engine. Designed for
-generating batches of model inputs: black backgrounds, green/red candles,
-and optional price/index axes. No GPU or plotting framework is needed.
+Stream candlestick images from a CSV or render OHLC data already in memory.
+Rust handles CSV parsing, windowing, and rendering. Python receives batches
+of **`(B, H, W, 3)` uint8 RGB images**. No GPU or plotting framework is needed.
 
-Pass **`(B, N, 4)` OHLC data** and receive **`(B, H, W, 3)` RGB images**.
-Each image contains the whole trajectory of its sample, from left to right.
-This is a focused raster renderer, not a full mplfinance API replacement.
+- [`CandleDataLoader`](#stream-images-from-a-csv) reads a file one batch at a time.
+- [`render()` and `render_into()`](#render-in-memory-data) accept NumPy arrays
+  or candle dictionaries.
+- [CSV benchmarks](#csv-streaming-performance) measure the complete loop from
+  opening the file to producing RGB batches.
 
 ## Install
 
@@ -36,7 +38,111 @@ development extras and run `maturin build --release --locked`. Install the
 resulting wheel from `target/wheels/` on a matching Python version, OS, and CPU
 architecture with `python -m pip install path/to/package.whl`.
 
-## Use
+## Stream images from a CSV
+
+Give `CandleDataLoader` a path to a UTF-8 CSV with a header. It finds
+`open`, `high`, `low`, and `close` by name, ignoring case and surrounding
+whitespace. Extra columns are fine. Rows stay in file order. For example,
+the first few lines of `prices.csv` might look like this.
+
+```csv
+open_time,open,high,low,close,volume
+2024-01-02 09:30:00,10,14,9,13,120
+2024-01-02 10:30:00,13,15,10,11,205
+2024-01-02 11:30:00,11,16,10,15,167
+```
+
+The following loop uses 64 rows per image. To try it with just the three
+rows above, set `window_size=2`.
+
+```python
+from candle_maker import CandleDataLoader
+
+loader = CandleDataLoader(
+    "prices.csv",
+    window_size=64,    # candles per image
+    stride=1,          # rows between window starts
+    batch_size=256,    # images per batch
+    height=128,
+    width=128,
+    reuse_buffer=True,
+)
+
+for images in loader:
+    # Consume this batch before requesting the next one.
+    print(images.shape, images.dtype)  # (B, 128, 128, 3), uint8
+```
+
+By default the first two images use rows 1–64 and 2–65, counting data rows
+from 1. Set `stride=64` for consecutive, non-overlapping 64-candle charts.
+Rust reads and validates each row once per pass, parses timestamps, and
+carries overlapping rows across batch boundaries. The renderer reads windows
+directly from that shared block. For example, 256 overlapping windows of 64
+candles at stride 1 need just 319 source rows in the batch. Each new loop
+over the loader reopens the file from the beginning.
+
+- **Batch size.** Only complete windows produce images. A short final batch
+  is returned unless `drop_last=True`. A file with a valid header and fewer
+  rows than one window yields no batches.
+- **Storage.** The default `reuse_buffer=False` gives each batch independent
+  storage. With `reuse_buffer=True`, copy any images you keep before advancing
+  the iterator. This includes images passed to asynchronous consumers.
+- **Axes.** The default is `use_axis=False`. Set it to `True` for price and
+  index labels. Add `time_column="open_time"` to replace indices with dates
+  and times. Axes require height ≥ 64 and width ≥ 112.
+
+To render dated images or read the underlying prices, use separate passes.
+
+```python
+dated = CandleDataLoader(
+    "prices.csv", window_size=2, use_axis=True, time_column="open_time",
+)
+for images in dated:
+    print(images.shape)  # (2, 128, 128, 3) for the three example rows
+
+for prices in dated.iter_ohlc():
+    print(prices.shape, prices.dtype)  # (2, 2, 4) float64, no rendering
+```
+
+`iter_ohlc()` yields independent arrays shaped `(B, window_size, 4)` in
+open, high, low, close order. The loader validates a selected time column
+even with axes off. Use ISO calendar dates with a space or `T` before the
+time. Either omit timezone offsets throughout the file or supply them on
+every row. Timestamps with `Z` or numeric offsets display in UTC.
+
+The loader skips blank lines and checks every data row, including rows in
+stride gaps. Malformed prices, inconsistent OHLC, and invalid timestamps
+raise `ValueError` with the path and line number when the reader reaches them.
+Use comma-separated fields, double quotes for escaping, and decimal or
+scientific notation for prices.
+
+### CSV streaming performance
+
+With reusable 128 × 128 output and axes off, the Rust loader produced
+**350,238 images/s**. A full pass over 68,149 hourly BTCUSDT rows took
+**194.4 ms**, down from 375.4 ms with the Python loader.
+
+| Output | Axes | Buffer | Python loader/s | Rust loader/s | Speedup |
+| --- | --- | --- | ---: | ---: | ---: |
+| 128 × 128 | Off | Reused | 181,366 | 350,238 | **1.93×** |
+| 128 × 128 | Off | Fresh | 87,565 | 118,840 | 1.36× |
+| 128 × 128 | Index | Reused | 169,543 | 316,720 | 1.87× |
+| 128 × 128 | Date/time | Reused | 61,589 | 293,423 | **4.76×** |
+| 256 × 512 | Off | Reused | 36,050 | 39,718 | 1.10× |
+| Raw OHLC windows | Off | Fresh | 377,460 | 1,608,666 | 4.26× |
+
+Rates are images per second, except the last row, which measures raw windows
+per second. Both loaders used the same Rust renderer. The benchmark checked
+all 68,086 outputs for equality before timing six alternating passes per
+loader. Each pass reopened the file and included reading, validation,
+windowing, and any rendering. The table reports throughput at the median
+pass time with a warm file cache.
+
+Measured on an Intel Core i7-1165G7 with Windows 11 and Python 3.12.3,
+using 64 candles per window, stride 1, and batch size 256.
+[Method, raw timings, and reproduction commands](docs/benchmarks/streaming.md)
+
+## Render in-memory data
 
 ```python
 import numpy as np
@@ -219,10 +325,21 @@ uses ISO-format timestamps from the CSV's first column. Dictionary modes time
 input conversion in both engines and use separate output directories.
 Use `--rayon-threads 1 --engines rust rust_reuse` for the single-worker control.
 `examples/benchmark_batch_sizes.py` sweeps batch sizes and supports `--reuse-output`.
-`examples/render_csv.py path/to/prices.csv --use-axis` saves PNG previews (requires lowercase
-`open`, `high`, `low`, `close` column names and Pillow).
+
+The first command saves PNG previews with Pillow. The second times complete
+CSV passes including file reading, parsing, windowing, and RGB rendering.
+
+```sh
+python examples/render_csv.py path/to/prices.csv --use-axis --time-column open_time
+python examples/benchmark_csv.py path/to/prices.csv --reuse-buffer --compare-python --repeats 6
+```
+
+The preview uses non-overlapping windows by default. Pass `--stride 1` for
+the loader's sliding windows. The benchmark checks each batch against the
+previous loader, then alternates timed passes. Omit `--reuse-buffer` to
+measure independent output batches or `--compare-python` to time Rust alone.
 
 Datasets in `sample_data/`, build products, and local toolchains are intentionally
-ignored. Supply your own CSV; the basic usage example and synthetic benchmark
-need no dataset. `scripts/use-local-rust.ps1` is an optional helper for a toolchain
+ignored. The in-memory example and synthetic benchmark need no dataset.
+`scripts/use-local-rust.ps1` is an optional helper for a toolchain
 already installed in `.tools/`; normal Rust installations do not need it.
