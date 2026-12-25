@@ -1,6 +1,8 @@
 # Recorded mplfinance comparison
 
-For end-to-end file loading, see [six plot types with three palettes and optional axes](../../README.md#plot-type-benchmarks),
+For end-to-end file loading, see the [parsed row cache benchmarks](cache.md),
+[throughput analysis](throughput.md),
+[six plot types with three palettes and optional axes](../../README.md#plot-type-benchmarks),
 [raw color timings](colors.json),
 [all seven supervised formats](multimodal.md),
 [ETTm1 forecasts](ettm1.md),

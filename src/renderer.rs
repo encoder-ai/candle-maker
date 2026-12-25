@@ -53,6 +53,8 @@ pub enum RenderError {
 #[derive(Clone, Copy, Default)]
 pub struct RenderOptions<'a> {
     pub style: Option<&'a Style>,
+    /// Two image buffers are live when a forecast renders both sides.
+    pub paired_images: bool,
     pub use_axis: bool,
     pub time_labels: Option<&'a [Option<TimeTicks>]>,
     /// CSV batches can share rows. Dense NumPy batches use the full sample length.
@@ -96,7 +98,7 @@ pub fn render(
             stride,
             time_labels: options.time_labels,
         },
-        false,
+        Background::fresh(style.colors.background),
     );
     Ok(output)
 }
@@ -136,7 +138,12 @@ pub fn render_into(
             stride,
             time_labels: options.time_labels,
         },
-        true,
+        Background::reused(
+            style.colors.background,
+            image_len,
+            total_len,
+            options.paired_images,
+        ),
     );
     Ok(())
 }
@@ -250,21 +257,61 @@ fn zeroed_buffer(len: usize) -> Result<Vec<u8>, RenderError> {
     }
 }
 
-/// Fill whole RGB triples, including the interior of a hollow candle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Background {
+    Zeroed,
+    Byte(u8),
+    Pattern([u8; 3]),
+}
+
+impl Background {
+    fn fresh(color: [u8; 3]) -> Self {
+        if color == [0; 3] {
+            Self::Zeroed
+        } else {
+            Self::solid(color)
+        }
+    }
+
+    fn solid(color: [u8; 3]) -> Self {
+        if color == [color[0]; 3] {
+            Self::Byte(color[0])
+        } else {
+            Self::Pattern(color)
+        }
+    }
+
+    fn reused(color: [u8; 3], image_len: usize, total_len: usize, paired: bool) -> Self {
+        // Measured crossover on the CSV workload. Copying a growing RGB
+        // prefix helps at 128x128 but costs extra reads on large buffers.
+        let budget = if paired { 8 } else { 16 } * 1024 * 1024;
+        if (49..=64 * 1024).contains(&image_len) && total_len <= budget {
+            Self::Pattern(color)
+        } else {
+            Self::solid(color)
+        }
+    }
+
+    fn fill(self, bytes: &mut [u8]) {
+        match self {
+            Self::Zeroed => (),
+            Self::Byte(value) => bytes.fill(value),
+            Self::Pattern(color) => fill_pixels(bytes, color),
+        }
+    }
+}
+
 fn fill_pixels(bytes: &mut [u8], color: [u8; 3]) {
-    if color[0] == color[1] && color[0] == color[2] {
-        bytes.fill(color[0]);
-    } else {
-        // Start with a short pattern, then double it with bulk copies.
-        let mut filled = bytes.len().min(48);
-        for pixel in bytes[..filled].chunks_exact_mut(3) {
-            pixel.copy_from_slice(&color);
-        }
-        while filled < bytes.len() {
-            let count = filled.min(bytes.len() - filled);
-            bytes.copy_within(..count, filled);
-            filled += count;
-        }
+    debug_assert_eq!(bytes.len() % 3, 0);
+    // Seed 16 RGB pixels and double the initialized region.
+    let mut filled = bytes.len().min(48);
+    for pixel in bytes[..filled].chunks_exact_mut(3) {
+        pixel.copy_from_slice(&color);
+    }
+    while filled < bytes.len() {
+        let count = filled.min(bytes.len() - filled);
+        bytes.copy_within(..count, filled);
+        filled += count;
     }
 }
 
@@ -274,7 +321,7 @@ fn draw_batch(
     sample_len: usize,
     image_len: usize,
     layout: RenderLayout<'_>,
-    clear: bool,
+    background: Background,
 ) {
     let RenderLayout {
         style,
@@ -288,9 +335,7 @@ fn draw_batch(
         let draw = |(index, image): (usize, &mut [u8])| {
             let start = index * stride * style.channels();
             let sample = &data[start..start + sample_len];
-            if clear || style.colors.background != [0; 3] {
-                fill_pixels(image, style.colors.background);
-            }
+            background.fill(image);
             let ticks = time_labels.and_then(|labels| labels[index].as_ref());
             let sample_plot = if ticks.is_some() {
                 plot.with_time_labels()
@@ -413,7 +458,7 @@ fn draw_chart(
             let start = (y * width + plot.x + left) * 3;
             let end = (y * width + plot.x + right + 1) * 3;
             if hollow && y != open_y && y != close_y && right > left + 1 {
-                fill_pixels(&mut image[start..end], style.colors.background);
+                Background::solid(style.colors.background).fill(&mut image[start..end]);
                 image[start..start + 3].copy_from_slice(&color);
                 image[end - 3..end].copy_from_slice(&color);
                 continue;
@@ -433,9 +478,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn black_fill_depends_on_live_image_bytes() {
+        let black = [0; 3];
+        let len = 128 * 128 * 3;
+        assert_eq!(Background::fresh(black), Background::Zeroed);
+        assert_eq!(
+            Background::reused(black, len, 256 * len, false),
+            Background::Pattern(black)
+        );
+        assert_eq!(
+            Background::reused(black, len, 256 * len, true),
+            Background::Byte(0)
+        );
+        assert_eq!(
+            Background::reused(black, len, 512 * len, false),
+            Background::Byte(0)
+        );
+        assert_eq!(
+            Background::reused(black, 4 * len, 4 * len, false),
+            Background::Byte(0)
+        );
+    }
+
+    #[test]
     fn background_fill_preserves_rgb_order_across_copy_boundaries() {
-        for n in [0, 1, 15, 16, 17, 33, 257, 16384] {
-            for color in [[255; 3], [0; 3], [9, 41, 136]] {
+        for n in [0, 1, 15, 16, 17, 31, 32, 33, 257, 16384, 131072] {
+            for color in [[255; 3], [0; 3], [30; 3], [9, 41, 136]] {
                 let mut bytes = vec![123; n * 3];
                 fill_pixels(&mut bytes, color);
                 assert_eq!(bytes, color.repeat(n));

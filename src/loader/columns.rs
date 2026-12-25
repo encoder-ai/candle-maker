@@ -7,6 +7,7 @@ pub(super) type ForecastSpec = (usize, Option<Vec<String>>, Option<Vec<String>>)
 const OHLC: [&str; 4] = ["open", "high", "low", "close"];
 const TIME_NAMES: [&str; 4] = ["date", "datetime", "timestamp", "time"];
 
+#[derive(Clone)]
 pub(super) struct Forecast {
     pub horizon: usize,
     pub features: usize,
@@ -14,6 +15,7 @@ pub(super) struct Forecast {
     pub targets: Vec<usize>,
 }
 
+#[derive(Clone)]
 pub(super) struct Columns {
     count: usize,
     numeric: Vec<usize>,

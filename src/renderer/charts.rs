@@ -13,6 +13,7 @@ type ColorSpec = (
 );
 pub type ChartSpec = (String, Option<f64>, usize, Option<Names>, Option<ColorSpec>);
 
+#[derive(Clone)]
 pub(super) struct Colors {
     pub background: Color,
     pub up: Color,
@@ -63,6 +64,7 @@ pub(super) enum Kind {
     Pnf,
 }
 
+#[derive(Clone)]
 pub struct Style {
     pub(super) colors: Colors,
     pub(super) kind: Kind,
