@@ -1,4 +1,4 @@
-"""Stream time-series forecast pairs or render OHLC batches with Rust."""
+"""Stream time-series forecasts and render batches of charts with Rust."""
 
 from operator import index
 from collections.abc import Mapping, Sequence
@@ -9,6 +9,7 @@ import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
 from ._loader import DataLoader, DataSplits
+from ._plots import AxisNames, Color, LineColor, PlotType, chart_spec, color_spec
 from ._native import render as _render
 from ._native import render_into as _render_into
 from ._timestamps import normalize_time as _normalize_time, time_ticks as _time_ticks
@@ -77,11 +78,41 @@ def _prepare_records(ohlc):
     return _prepare_ohlc(prices), times
 
 
-def _prepare_input(ohlc, width, use_axis):
+def _prepare_input(ohlc, width, use_axis, plot_type, line_indices):
+    line = plot_type == "line"
+    if not line and line_indices is not None:
+        raise ValueError("line_indices requires plot_type='line'")
+    labels = None
     if _is_record_input(ohlc):
         data, times = _prepare_records(ohlc)
-        return data, _time_ticks(times, width) if use_axis else None
-    return _prepare_ohlc(ohlc), None
+        if use_axis and plot_type not in ("renko", "pnf"):
+            labels = _time_ticks(times, width)
+    elif line:
+        data = np.asarray(ohlc)
+        if data.dtype.kind not in "fiu":
+            raise TypeError("line data must contain real numeric values")
+        if data.ndim == 1:
+            data = data[:, None]
+        if data.ndim == 2:
+            data = data[None]
+        if data.ndim != 3 or not data.shape[1] or not data.shape[2]:
+            raise ValueError("line data requires (N,), (N,C) or (B,N,C) with positive N and C")
+    else:
+        return _prepare_ohlc(ohlc), None
+    if line:
+        if line_indices is not None:
+            if not isinstance(line_indices, Sequence) or any(
+                isinstance(i, (bool, np.bool_)) for i in line_indices
+            ):
+                raise TypeError("line_indices requires a sequence of integers")
+            indices = tuple(index(i) for i in line_indices)
+            if not indices or len(set(indices)) != len(indices) or any(i < 0 or i >= data.shape[2] for i in indices):
+                raise ValueError("line_indices must select valid channels")
+            data = data[:, :, indices]
+        elif data.shape[2] == 4:
+            data = data[:, :, 3:]
+        data = np.require(data, dtype=np.float64, requirements=["C", "A"])
+    return data, labels
 
 
 def _prepare_ohlc(ohlc: ArrayLike) -> NDArray[np.float64]:
@@ -106,13 +137,25 @@ def _prepare_axis(use_axis: bool) -> bool:
     return bool(use_axis)
 
 
-def render(ohlc: OHLCInput, height: int, width: int, *, use_axis: bool = False) -> NDArray[np.uint8]:
+def render(ohlc: OHLCInput, height: int, width: int, *, use_axis: bool = False,
+           plot_type: PlotType = "candle", axis_names: AxisNames | None = None,
+           background_color: Color | None = None, up_color: Color | None = None,
+           down_color: Color | None = None, line_color: LineColor | None = None,
+           axis_color: Color | None = None,
+           brick_size: float | None = None, box_size: float | None = None,
+           reversal: int = 3, line_indices: Sequence[int] | None = None) -> NDArray[np.uint8]:
     """Render `(B, N, 4)` OHLC data to `(B, height, width, 3)` uint8 RGB.
+
+    plot_type selects candle, hollow, ohlc, line, renko or pnf. Line also
+    accepts (N,), (N,C) or (B,N,C) series. Four columns default to close.
+    line_indices overrides this selection. axis_names is an optional (x,y)
+    tuple. Renko brick_size and P&F box_size are in price units.
 
     Columns are open, high, low, close; candles run left to right in input
     order. A single `(N, 4)` trajectory is treated as a batch of size one.
-    Each chart scales independently. Rising/unchanged candles are green,
-    falling candles red, and the background black. Set use_axis=True for
+    Each chart scales independently. Default candles are green or red on
+    black. Colors accept names, #RGB, #RRGGBB or (r, g, b) integer tuples.
+    line_color also accepts a tuple of colors. Set use_axis=True for
     price ticks on the left and zero-based candle indices along the bottom.
     Axes use fixed bitmap labels and require height >= 64 and width >= 112.
     A list of open/high/low/close dictionaries is one sample; a nested list
@@ -120,7 +163,7 @@ def render(ohlc: OHLCInput, height: int, width: int, *, use_axis: bool = False) 
     and time labels. Supply time for all or no candles within each sample.
     Aware datetimes display in UTC; naive datetimes display as supplied.
 
-    Values must be finite and satisfy low <= open/close <= high. At least
+    Values must be finite. OHLC plots require low <= open/close <= high. At least
     one candle per chart and positive integer image dimensions are required.
     An empty batch is supported. Dense candles may share pixel columns.
     """
@@ -131,15 +174,23 @@ def render(ohlc: OHLCInput, height: int, width: int, *, use_axis: bool = False) 
         raise ValueError("height and width must be positive integers")
 
     use_axis = _prepare_axis(use_axis)
-    data, time_ticks = _prepare_input(ohlc, width, use_axis)
-    return _render(data, height, width, use_axis, time_ticks)
+    colors = color_spec(background_color, up_color, down_color, line_color, axis_color)
+    chart = chart_spec(plot_type, brick_size, box_size, reversal, axis_names, colors)
+    data, time_ticks = _prepare_input(ohlc, width, use_axis, plot_type, line_indices)
+    return _render(data, height, width, use_axis, time_ticks, chart)
 
 
-def render_into(ohlc: OHLCInput, out: NDArray[np.uint8], *, use_axis: bool = False) -> NDArray[np.uint8]:
+def render_into(ohlc: OHLCInput, out: NDArray[np.uint8], *, use_axis: bool = False,
+                plot_type: PlotType = "candle", axis_names: AxisNames | None = None,
+                background_color: Color | None = None, up_color: Color | None = None,
+                down_color: Color | None = None, line_color: LineColor | None = None,
+                axis_color: Color | None = None,
+                brick_size: float | None = None, box_size: float | None = None,
+                reversal: int = 3, line_indices: Sequence[int] | None = None) -> NDArray[np.uint8]:
     """Render into an existing `(B, H, W, 3)` C-contiguous uint8 RGB buffer.
 
     Returns the same array. Dimensions are inferred from `out`. The whole
-    buffer is cleared to black before drawing, so it can be reused for the
+    buffer is reset to background_color before drawing, so it can be reused for the
     next batch. Invalid OHLC leaves `out` unchanged. Values and appearance
     follow `render()`, including optional price/index axes via use_axis=True.
     Input and output must not overlap.
@@ -157,10 +208,12 @@ def render_into(ohlc: OHLCInput, out: NDArray[np.uint8], *, use_axis: bool = Fal
     if not out.flags.c_contiguous or not out.flags.writeable:
         raise ValueError("out must be C-contiguous and writable")
     use_axis = _prepare_axis(use_axis)
-    data, time_ticks = _prepare_input(ohlc, out.shape[2], use_axis)
+    colors = color_spec(background_color, up_color, down_color, line_color, axis_color)
+    chart = chart_spec(plot_type, brick_size, box_size, reversal, axis_names, colors)
+    data, time_ticks = _prepare_input(ohlc, out.shape[2], use_axis, plot_type, line_indices)
     if out.shape[0] != data.shape[0]:
         raise ValueError("out batch size must match ohlc")
     if np.shares_memory(data, out):
         raise ValueError("ohlc and out must not overlap")
-    _render_into(data, out, use_axis, time_ticks)
+    _render_into(data, out, use_axis, time_ticks, chart)
     return out

@@ -20,6 +20,7 @@ pub(super) struct Columns {
     pub names: Vec<String>,
     pub time: Option<usize>,
     pub ohlc: Option<[usize; 4]>,
+    pub lines: Vec<usize>,
     pub forecast: Option<Forecast>,
 }
 
@@ -29,6 +30,7 @@ impl Columns {
         time_column: Option<&str>,
         forecast: Option<ForecastSpec>,
         images: bool,
+        line_columns: Option<Vec<String>>,
     ) -> Result<Self, String> {
         // Resolve once per iterator. Never infer numeric types by sampling
         // data rows: a malformed first value must not hide an entire series.
@@ -49,23 +51,26 @@ impl Columns {
         };
         let time = time_column.map(find).transpose()?;
         let has_ohlc = OHLC.iter().all(|&key| lookup.contains_key(key));
-        let images = images || forecast.is_none();
+        let images = (images || forecast.is_none()) && line_columns.is_none();
         if images && !has_ohlc {
             return Err("image mode requires open, high, low, close columns. Use output_type='ts' for other series".into());
         }
+        let series = || {
+            names
+                .iter()
+                .enumerate()
+                .filter(|(i, name)| match time {
+                    Some(t) => *i != t,
+                    None => !TIME_NAMES.contains(&name.to_lowercase().as_str()),
+                })
+                .map(|(_, name)| name.to_string())
+                .collect::<Vec<_>>()
+        };
         let (mut numeric, forecast) = if let Some((horizon, features, targets)) = forecast {
             let features = match features {
                 Some(selected) => selected,
                 None if has_ohlc => OHLC.map(String::from).to_vec(),
-                None => names
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, name)| match time {
-                        Some(t) => *i != t,
-                        None => !TIME_NAMES.contains(&name.to_lowercase().as_str()),
-                    })
-                    .map(|(_, name)| name.to_string())
-                    .collect(),
+                None => series(),
             };
             let targets = targets.as_deref().unwrap_or(&features);
             if horizon == 0 || features.is_empty() || targets.is_empty() {
@@ -110,17 +115,40 @@ impl Columns {
             (Vec::new(), None)
         };
         // Reuse selected numeric values and append only missing candle fields.
+        let mut pack = |key: &str| -> Result<usize, String> {
+            let col = find(key)?;
+            Ok(numeric.iter().position(|&i| i == col).unwrap_or_else(|| {
+                numeric.push(col);
+                numeric.len() - 1
+            }))
+        };
         let mut ohlc = None;
         if images {
             let mut indices = [0; 4];
             for (index, key) in indices.iter_mut().zip(OHLC) {
-                let col = find(key)?;
-                *index = numeric.iter().position(|&i| i == col).unwrap_or_else(|| {
-                    numeric.push(col);
-                    numeric.len() - 1
-                });
+                *index = pack(key)?;
             }
             ohlc = Some(indices);
+        }
+        let mut lines = Vec::new();
+        if let Some(mut selection) = line_columns {
+            if selection.is_empty() {
+                selection = if lookup.contains_key("close") {
+                    vec!["close".to_owned()]
+                } else {
+                    series()
+                };
+            }
+            if selection.is_empty() {
+                return Err("line charts require at least one numeric column".into());
+            }
+            for name in selection {
+                let i = pack(&name)?;
+                if lines.contains(&i) {
+                    return Err(format!("duplicate line column '{name}'"));
+                }
+                lines.push(i);
+            }
         }
         if time.is_some_and(|t| numeric.contains(&t)) {
             return Err("time_column cannot also be a numeric feature or target".into());
@@ -131,6 +159,7 @@ impl Columns {
             numeric,
             time,
             ohlc,
+            lines,
             forecast,
         })
     }
@@ -240,10 +269,10 @@ mod tests {
     fn generic_forecast_infers_file_order_without_a_clock() {
         let mut records = Records::new(&b"wind,rain,pressure\n"[..]).unwrap();
         let header = records.read().unwrap().unwrap();
-        let columns = Columns::new(&header, None, Some((4, None, None)), false).unwrap();
+        let columns = Columns::new(&header, None, Some((4, None, None)), false, None).unwrap();
         assert_eq!(columns.numeric, [0, 1, 2]);
         assert_eq!(columns.forecast.unwrap().targets, [0, 1, 2]);
-        assert!(Columns::new(&header, None, None, true).is_err());
+        assert!(Columns::new(&header, None, None, true, None).is_err());
     }
 
     #[test]
@@ -252,7 +281,7 @@ mod tests {
         let header = records.read().unwrap().unwrap();
         for time in [None, Some("Date")] {
             let spec = (1, None, Some(vec!["ot".into(), "HUFL".into()]));
-            let columns = Columns::new(&header, time, Some(spec), false).unwrap();
+            let columns = Columns::new(&header, time, Some(spec), false, None).unwrap();
             assert_eq!(columns.numeric, [0, 2, 3]);
             assert_eq!(columns.names, ["HUFL", "HULL", "OT"]);
             assert_eq!(columns.forecast.unwrap().targets, [2, 0]);
@@ -264,7 +293,7 @@ mod tests {
         let mut records = Records::new(&b"sampled,temperature\n"[..]).unwrap();
         let header = records.read().unwrap().unwrap();
         let spec = (1, None, Some(vec!["sampled".into()]));
-        assert!(Columns::new(&header, Some("sampled"), Some(spec), false).is_err());
+        assert!(Columns::new(&header, Some("sampled"), Some(spec), false, None).is_err());
     }
 
     #[test]
@@ -275,8 +304,14 @@ mod tests {
             Some(vec!["rain".into(), "temp".into()]),
             Some(vec!["pressure".into(), "RAIN".into()]),
         );
-        let columns =
-            Columns::new(&records.read().unwrap().unwrap(), None, Some(spec), false).unwrap();
+        let columns = Columns::new(
+            &records.read().unwrap().unwrap(),
+            None,
+            Some(spec),
+            false,
+            None,
+        )
+        .unwrap();
         assert_eq!(columns.width(), 3);
         let mut first = [0.; 3];
         columns
@@ -302,8 +337,14 @@ mod tests {
             Some(vec!["volume".into(), "close".into()]),
             Some(vec!["close".into()]),
         );
-        let columns =
-            Columns::new(&records.read().unwrap().unwrap(), None, Some(spec), true).unwrap();
+        let columns = Columns::new(
+            &records.read().unwrap().unwrap(),
+            None,
+            Some(spec),
+            true,
+            None,
+        )
+        .unwrap();
         assert_eq!(columns.width(), 5);
         let mut row = [0.; 5];
         columns

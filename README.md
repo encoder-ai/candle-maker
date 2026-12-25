@@ -1,22 +1,23 @@
 # Candle Maker
 
 `DataLoader` streams a CSV into NumPy batches for forecasting or
-candlestick rendering. Rust reads the file, validates the selected columns,
+chart rendering. Rust reads the file, validates the selected columns,
 and builds overlapping windows one batch at a time. For forecasting, choose
 numeric arrays, images, or both on each side of an `(X, y)` pair.
 
 | `output_type` | Input | Output per batch |
 | --- | --- | --- |
 | [`"ts"`](#stream-forecast-pairs) | Numeric time series | `(X, y)` with shapes `(B, lookback, features)` and `(B, horizon, targets)`, both `float64` |
-| [`"image"`](#stream-images-from-a-csv) (default), no horizon | OHLC candles | `(B, height, width, 3)` RGB images, `uint8` |
-| [`"image"` with a horizon](#forecast-with-images) | OHLC candles | Images replace the input, the target, or both |
-| [`"both"`](#forecast-with-images) | OHLC candles | Images accompany the numeric input, target, or both |
+| [`"image"`](#stream-images-from-a-csv) (default), no horizon | OHLC or numeric lines | `(B, height, width, 3)` RGB images, `uint8` |
+| [`"image"` with a horizon](#forecast-with-images) | OHLC or numeric lines | Images replace the input, the target, or both |
+| [`"both"`](#forecast-with-images) | OHLC or numeric lines | Images accompany the numeric input, target, or both |
 
 For data already in memory, [`render()` and `render_into()`](#render-in-memory-data)
 accept numeric arrays or candle dictionaries. No GPU or plotting framework is needed.
 
 See [forecasting from ETTm1](#forecasting-from-ettm1) for a multivariate
-CSV without candle columns. Only `output_type="ts"` accepts these files.
+CSV without candle columns. Use `output_type="ts"` for numeric pairs or
+[`plot_type="line"`](#plot-types-and-axes) to include images.
 All modes support [train, validation, and test splits](#train-validation-and-test-splits)
 with disjoint source rows.
 
@@ -47,6 +48,140 @@ To distribute without requiring Rust on the receiving machine, install the
 development extras and run `maturin build --release --locked`. Install the
 resulting wheel from `target/wheels/` on a matching Python version, OS, and CPU
 architecture with `python -m pip install path/to/package.whl`.
+
+## Plot types and axes
+
+`DataLoader`, `render()` and `render_into()` share the same `plot_type`
+argument and [color options](#chart-colors). These six charts show the same 48 hourly BTCUSDT rows from
+May 30–31, 2025. All pixels inside the charts, including the labels,
+come from the Rust renderer.
+
+![Six charts of the same BTCUSDT window with labeled axes](docs/assets/plot-types.png)
+
+| `plot_type` | What each image shows | Horizontal axis |
+| --- | --- | --- |
+| `"candle"` (default) | Filled open-to-close bodies with high and low wicks | Row or time |
+| `"line"` | One or more numeric series on a shared vertical scale | Row or time |
+| `"ohlc"` | Low-to-high bar with open on the left and close on the right | Row or time |
+| `"hollow"` | Hollow bodies for close above open, filled otherwise. Color compares close to the previous close in this window. The first bar uses its open. | Row or time |
+| `"renko"` | One brick per completed price step, with two steps required to reverse | Brick index |
+| `"pnf"` | Point and Figure columns of rising Xs and falling Os | Column index |
+
+```python
+import numpy as np
+from candle_maker import DataLoader, render, render_into
+
+prices = np.array([[10, 14, 9, 13], [13, 15, 10, 11], [11, 16, 10, 15]])
+plain = render(prices, 128, 256, plot_type="ohlc")
+labeled = np.empty_like(plain)
+render_into(prices, labeled, plot_type="ohlc", use_axis=True,
+            axis_names=("Hour", "USDT"))
+
+charts = DataLoader(
+    "sample_data/BTCUSDT-1h.csv", plot_type="renko", brick_size=150,
+    window_size=96, height=256, width=512, use_axis=True,
+)
+```
+
+By default, `use_axis=False` draws only the chart. Set `use_axis=True`
+for axis names, ticks and labels within the same image dimensions
+(minimum 64 × 112). Names default to INDEX or TIME and PRICE or VALUE.
+Renko and Point and Figure use BRICK and COLUMN respectively. Override
+both names with `axis_names=(x_name, y_name)`. Each accepts 1–9 ASCII
+letters, digits, spaces, dots or hyphens and displays in uppercase.
+For time-based plots, supply `time_column` in a CSV or `time` in every
+candle dictionary to show dates and times. Movement charts retain their
+sequence indices because one row can generate zero or several marks.
+
+### Chart colors
+
+Use the same color keywords with `DataLoader`, `render()` and `render_into()`.
+The examples below use two palettes on the same BTCUSDT window.
+
+![Six chart types with light and dark backgrounds, matching axis labels and custom data colors](docs/assets/chart-colors.png)
+
+| Keyword | Default | What it changes |
+| --- | --- | --- |
+| `background_color` | `#000000` | Entire canvas, including margins and hollow interiors |
+| `up_color` | `#00FF00` | Rising candles, wicks, OHLC bars, upward bricks and Xs |
+| `down_color` | `#FF0000` | Falling candles, wicks, OHLC bars, downward bricks and Os |
+| `line_color` | Eight-color palette starting with `#48B9FF` | Line series and the dash for a window without a completed movement |
+| `axis_color` | `#C8C8C8` | Axis lines, names, ticks, values, dates and times when `use_axis=True` |
+
+Pass a name, `"#RGB"`, `"#RRGGBB"` or a tuple of three integers from 0 to
+255. Supported names are `black`, `white`, `red`, `green`, `blue`, `yellow`,
+`cyan`, `magenta`, `gray` (or `grey`), `orange` and `purple`. Names ignore
+case. Each omitted color or `None` keeps its default. Set the foreground
+and axis colors explicitly for contrast on light backgrounds.
+
+```python
+import numpy as np
+from candle_maker import DataLoader, render, render_into
+
+light = dict(
+    background_color="white", up_color="#007F63", down_color="#C63443",
+    line_color="#195BBC", axis_color=(38, 61, 85),
+)
+prices = np.array([[10, 14, 9, 13], [13, 15, 10, 11], [11, 16, 10, 15]])
+image = render(prices, 128, 256, plot_type="hollow", use_axis=True, **light)
+out = np.empty_like(image)
+render_into(prices, out, plot_type="line", use_axis=False, **light)
+
+loader = DataLoader(
+    "sample_data/BTCUSDT-1h.csv", output_type="both", image_window="both",
+    window_size=96, horizon=24, use_axis=True, reuse_buffer=True, **light,
+)
+```
+
+The loader uses the same colors on both sides of each forecast and in
+every split. Colors leave numeric values unchanged. Reused buffers are
+cleared to the requested background on every batch. Color options require
+image output, so omit them with `output_type="ts"`.
+
+For multivariate lines, one color applies to every series. A tuple such as
+`line_color=("#195BBC", (198, 52, 67))` cycles through series in selection
+order. Only the colors relevant to the selected plot are drawn.
+
+### Numeric line charts
+
+Line charts also work on data without OHLC fields. Choose the plotted
+columns independently of the numeric inputs and targets.
+
+```python
+from candle_maker import DataLoader
+
+loader = DataLoader(
+    "sample_data/ETTm1.csv", output_type="both", plot_type="line",
+    line_columns=["HUFL", "OT"], image_window="lookback",
+    window_size=96, horizon=24, target_columns="OT",
+    time_column="date", use_axis=True, axis_names=("Time", "Value"),
+    height=192, width=384,
+)
+for (X, chart), y in loader.split().train:
+    print(X.shape, chart.shape, y.shape)  # (B,96,7) (B,192,384,3) (B,24,1)
+    break
+```
+
+By default, the CSV line plot uses `close` if present, otherwise all
+non-time columns in CSV order. Use `line_columns="OT"` to select one.
+In memory, pass an array shaped `(N,)`, `(N,C)` or `(B,N,C)`. Four channels
+default to the closing price at index 3. Other widths draw every channel.
+Override either default with `line_indices=[0, 2]`, for example.
+The eight default line colors cycle in selection order.
+
+### Price movement charts
+
+Renko and Point and Figure use closes and start at the first close of
+each window. Set `brick_size` for Renko or `box_size` for Point and Figure
+in price units. Point and Figure reverses after `reversal=3` boxes by
+default. With no fixed size, one step is 1/16 of that window's closing
+price range. A dash in the first line color means no step completed. Fixed sizes requiring
+more than 4,096 levels from the first close raise a `ValueError`.
+
+The loader still counts lookback, horizon and stride in **source rows**.
+It computes thresholds, colors and scales separately for each side of
+each sample. Horizon values never enter a lookback chart. Small images can
+merge adjacent marks, so increase the resolution for dense charts.
 
 ## Stream forecast pairs
 
@@ -200,11 +335,11 @@ only its own OHLC values and timestamps for scaling and labels. Future
 prices cannot change the input image. The target image belongs only in
 **y**. A chart without axes does not encode the absolute price scale.
 
-- Images always use open, high, low, and close, even for a single numeric
-  target. Rust parses shared columns once. Numeric arrays are `float64`
+- All plot types except `"line"` require OHLC columns, even for a single
+  numeric target. Rust parses shared columns once. Numeric arrays are `float64`
   and images are `uint8` RGB. With `reuse_buffer=True`, copy every array
   you retain before advancing the iterator.
-- For any image-producing forecast, `loader.iter_ohlc()` and
+- For image-producing forecasts with OHLC data, `loader.iter_ohlc()` and
   `loader.iter_ohlc("horizon")` provide separate passes over the aligned
   raw lookbacks and horizons. They yield arrays shaped `(B, rows, 4)`.
 - All seven formats require `window_size + horizon` rows per sample.
@@ -213,7 +348,7 @@ prices cannot change the input image. The target image belongs only in
 
 ## Stream images from a CSV
 
-Standalone image mode uses the `open`, `high`, `low`, and `close` columns from the
+The default candlestick plot uses the `open`, `high`, `low`, and `close` columns from the
 [same example CSV](#stream-forecast-pairs). Extra columns are fine.
 The following loop uses 64 rows per image. To try it with just the three
 rows above, set `window_size=2`.
@@ -285,7 +420,7 @@ scientific notation for prices.
 `loader.split()` divides the CSV chronologically **before** building windows.
 The default is 70% training, 15% validation, and 15% test. A forecast's
 lookback and entire horizon must fit in the same split. An image and its
-underlying OHLC window follow the same rule. Windows can overlap within a
+underlying source window follow the same rule. Windows can overlap within a
 split, but no source row is shared across splits.
 
 ```python
@@ -310,7 +445,7 @@ for images in splits.validation:
 ```
 
 The result is a `DataSplits` tuple with three independent, reusable loaders.
-The original loader still reads the whole file. In image mode,
+The original loader still reads the whole file. For the candlestick example,
 `splits.test.iter_ohlc()` returns the exact windows used for test images.
 
 - Set `time_column` to reject duplicate or decreasing timestamps during
@@ -343,6 +478,38 @@ because they would cross a split boundary.
 | BTCUSDT-1h, 64 candles per image | 47,641 | 10,159 | 10,160 | 126 |
 
 ## CSV streaming performance
+
+### Plot type benchmarks
+
+Each configuration streamed 68,086 images from 68,149 hourly BTCUSDT rows
+with a 64-row window, stride 1, batch size 256, 128 × 128 RGB output and
+buffer reuse. The labeled runs include axis names, numeric ticks and
+index labels. All runs omit timestamp parsing. Line uses close, and
+Renko and Point and Figure use automatic sizing.
+
+Rates are **images per second**. Default uses the original black background.
+Light and dark use the [custom palettes](#chart-colors) shown above, with
+white and `#1E1E2E` backgrounds respectively.
+
+| `plot_type` | Plain default | Plain light | Plain dark | Labeled default | Labeled light | Labeled dark |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `"candle"` | 290,464 | 301,857 | 333,117 | 259,864 | 248,692 | 247,179 |
+| `"line"` | 309,862 | 307,622 | 386,645 | 312,670 | 296,963 | 348,744 |
+| `"ohlc"` | 301,088 | 307,283 | 393,679 | 290,623 | 296,958 | 314,631 |
+| `"hollow"` | 303,843 | 302,611 | 341,451 | 264,298 | 253,698 | 266,452 |
+| `"renko"` | 318,554 | 313,357 | 392,314 | 305,297 | 299,097 | 340,181 |
+| `"pnf"` | 298,712 | 302,886 | 362,900 | 277,002 | 293,791 | 330,269 |
+
+Before timing, the [benchmark](examples/benchmark_plot_types.py) verified
+every streamed image against `render()` applied to independent NumPy
+windows. Both paths use the same Rust drawing code. The rates above are
+the image count divided by the median of five full CSV passes, with test
+order rotated between rounds. Measurements include CSV reading, validation,
+windowing and drawing on an Intel Core i7-1165G7 running Windows 11 with
+Python 3.12.3 and NumPy 2.4.6. Axes reduce the available drawing area.
+Results vary with the hardware and system load. The [color benchmark data](docs/benchmarks/colors.json)
+includes the palettes and per-pass times for all 36 configurations.
+The [earlier default-only run](docs/benchmarks/plot-types.json) is also available.
 
 ### Seven supervised configurations
 
@@ -420,8 +587,9 @@ render_into(ohlc, out, use_axis=True)  # Returns out; H/W come from its shape.
 
 Input may be numeric array-like data; a single `(N, 4)` sample also works.
 Use contiguous `float64` input to avoid conversion overhead. Output is always
-C-contiguous RGB: black `(0, 0, 0)`, green `(0, 255, 0)` for `close >= open`,
-and red `(255, 0, 0)` otherwise. Each sample scales independently using its
+C-contiguous RGB. The [default colors](#chart-colors) for candles are black
+for the background, green for `close >= open` and red otherwise.
+Each sample scales independently using its
 lowest low and highest high, with approximately 5% vertical padding.
 
 Both functions also accept a **list of candle dictionaries** for one trajectory,
@@ -447,7 +615,7 @@ supplied; aware datetimes display in UTC. Input order and equal candle spacing
 are preserved. See [datetime rules and input benchmarks](docs/dictionary-input.md).
 
 Both functions default to **`use_axis=False`**, preserving the original pixels.
-Set **`use_axis=True`** for gray price ticks on the left and zero-based candle
+For candlesticks, set **`use_axis=True`** for axis names, price ticks and zero-based candle
 indices along the bottom, or date/time labels for timestamped dictionaries.
 The Rust engine draws a built-in 5x7 bitmap font; no font files or
 extra Python packages are needed. Labels use compact decimal/scientific notation.
@@ -456,7 +624,7 @@ left/right/top/bottom margins (32 bottom pixels for date/time labels) within the
 requested image dimensions. The entire
 trajectory fits in the remaining plot area; small images have denser candles.
 
-Values must be finite and satisfy `low <= open/close <= high`. At least one
+Values must be finite. OHLC charts require `low <= open/close <= high`. At least one
 candle and positive image dimensions are required; empty batches are supported.
 When there are more candles than image columns, candles can overlap.
 
@@ -581,6 +749,10 @@ Save PNG previews with Pillow or benchmark complete CSV passes.
 
 ```sh
 python examples/render_csv.py path/to/prices.csv --use-axis --time-column open_time
+python examples/render_csv.py path/to/prices.csv --plot-type pnf --box-size 150 --reversal 2 --use-axis
+python examples/render_csv.py path/to/prices.csv --plot-type hollow --background-color white --up-color "#007F63" --down-color "#C63443" --axis-color "#263D55" --use-axis
+python examples/benchmark_plot_types.py path/to/prices.csv --json output/plot-types.json
+python examples/benchmark_plot_types.py path/to/prices.csv --colors --json output/colors.json
 python examples/benchmark_csv.py path/to/prices.csv --reuse-buffer --compare-python --repeats 6
 python examples/benchmark_csv.py path/to/prices.csv --output-type ts --horizon 12 --targets close --reuse-buffer --compare-python --repeats 6
 python examples/benchmark_multimodal.py path/to/prices.csv --reuse-buffer --repeats 6

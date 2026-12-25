@@ -15,6 +15,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from . import _native
+from ._plots import AxisNames, Chart, Color, LineColor, PlotType, chart_spec, color_spec
 
 
 _OHLC = ("open", "high", "low", "close")
@@ -80,6 +81,11 @@ class DataLoader:
     With a horizon it replaces the indicated side(s) of (X, y) with images.
     output_type="both" pairs the numeric array with an image on those sides.
     image_window selects "lookback" (default), "horizon", or "both".
+    plot_type selects candle, ohlc, hollow, line, renko or pnf. Line charts
+    accept one or more numeric line_columns, including on non-OHLC files.
+    With use_axis=True, axis_names can override the default (x, y) captions.
+    Colors accept names, hex strings and RGB tuples. For multiple series
+    line_color also accepts a tuple of colors in column order.
     output_type="ts" yields float64 (X, y) pairs of shape (B, window_size, features)
     and (B, horizon, targets). Targets immediately follow each lookback.
     Forecasts use OHLC when all four columns exist. Otherwise they use the
@@ -91,13 +97,24 @@ class DataLoader:
     separated by stride rows. Only complete windows are emitted. Set
     drop_last to omit a short final batch, or reuse_buffer to overwrite
     the same output arrays on each step. Use iter_ohlc() in image mode for raw windows.
-    With use_axis=True, time_column selects ISO timestamps instead of indices.
+    With use_axis=True, time_column labels time-based plots with ISO timestamps.
     """
 
     path: str | PathLike[str]
     _: KW_ONLY
     output_type: Literal["ts", "image", "both"] = "image"
     image_window: Literal["lookback", "horizon", "both"] | None = None
+    plot_type: PlotType = "candle"
+    line_columns: Sequence[str] | None = None
+    brick_size: float | None = None
+    box_size: float | None = None
+    reversal: int = 3
+    axis_names: AxisNames | None = None
+    background_color: Color | None = None
+    up_color: Color | None = None
+    down_color: Color | None = None
+    line_color: LineColor | None = None
+    axis_color: Color | None = None
     window_size: int = 64
     horizon: int | None = None
     feature_columns: Sequence[str] | None = None
@@ -111,6 +128,7 @@ class DataLoader:
     drop_last: bool = False
     reuse_buffer: bool = False
     _partition: _Partition | None = field(default=None, repr=False)
+    _chart: Chart = field(init=False, repr=False, compare=False)
 
     def __post_init__(self):
         object.__setattr__(self, "path", Path(self.path))
@@ -119,6 +137,19 @@ class DataLoader:
         mode = self.output_type
         if mode not in ("ts", "image", "both"):
             raise ValueError("output_type must be 'ts', 'image' or 'both'")
+        colors = color_spec(self.background_color, self.up_color, self.down_color,
+                            self.line_color, self.axis_color)
+        if mode == "ts" and colors is not None:
+            raise ValueError("chart colors require output_type='image' or 'both'")
+        object.__setattr__(self, "_chart", chart_spec(
+            self.plot_type, self.brick_size, self.box_size, self.reversal, self.axis_names, colors
+        ))
+        if mode == "ts" and (self.plot_type != "candle" or self.axis_names is not None):
+            raise ValueError("plot_type and axis_names require image output")
+        if self.line_columns is not None:
+            if self.plot_type != "line":
+                raise ValueError("line_columns requires plot_type='line'")
+            object.__setattr__(self, "line_columns", _names(self.line_columns, "line_columns"))
         if self.image_window is not None:
             if not isinstance(self.image_window, str):
                 raise TypeError("image_window must be a string")
@@ -160,13 +191,15 @@ class DataLoader:
             targets = features if self.target_columns is None else _names(self.target_columns, "target_columns")
             # Keep the existing OHLC/time conflict check before opening a file.
             # Rust resolves omitted columns when it reads the header.
-            selected = (features or _OHLC) + (targets or ()) + (_OHLC if mode != "ts" else ())
+            selected = (features or _OHLC) + (targets or ()) + (self.line_columns or ())
+            if mode != "ts" and self.plot_type != "line":
+                selected += _OHLC
             if self.time_column and self.time_column.strip().lower() in {s.lower() for s in selected}:
                 raise ValueError("time_column cannot also be a numeric feature or target")
             object.__setattr__(self, "feature_columns", features)
             object.__setattr__(self, "target_columns", targets)
 
-    def _stream(self) -> _native.CsvStream:
+    def _stream(self, *, raw_ohlc: bool = False) -> _native.CsvStream:
         part = self._partition
         if part is not None and _stamp(self.path) != part.stamp:
             raise ValueError("CSV changed after splitting. Create new splits from the original loader.")
@@ -176,6 +209,7 @@ class DataLoader:
         stream = _native.CsvStream(
             self.path, self.window_size, self.batch_size, self.stride,
             self.drop_last, self.time_column, forecast, self.output_type != "ts",
+            None if raw_ohlc else self._chart, None if raw_ohlc else self.line_columns,
         )
         if part is not None:
             stream.select_rows(part.offset, part.line, part.skip, len(part.rows))
@@ -243,7 +277,7 @@ class DataLoader:
             raise ValueError("iter_ohlc() requires output_type='image' or 'both'")
         if window not in ("lookback", "horizon") or (window == "horizon" and self.horizon is None):
             raise ValueError("choose 'lookback' or, for forecasts, 'horizon'")
-        stream = self._stream()
+        stream = self._stream(raw_ohlc=True)
         while stream.advance():
             yield stream.ohlc(window == "horizon")
 
